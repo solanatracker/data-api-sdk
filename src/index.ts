@@ -1,5 +1,5 @@
 // Export main class and interfaces
-export { Client, DataApiError, RateLimitError, ValidationError } from './data-api';
+export { Client, DataApiError, RateLimitError, ServiceUnavailableError, ValidationError } from './data-api';
 export type {
   DataApiConfig,
   RequestOptions,

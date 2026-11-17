@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- Trades v2: `getTokenTradesV2()`, `getPoolTradesV2()`, `getWalletTokenTradesV2()`, `getWalletPoolTradesV2()` and `getWalletTradesV2()` for the five `/v2` trade routes.
+- An `iterate…V2()` twin for each, which follows cursors through empty pages and retries a 503 up to 3 times after `retryAfter` seconds (1 when not sent, at most 30). An `ASC` walk stops at the newest trades.
+- Options `limit`, `cursor`, `sortDirection`, `timeFrom`/`timeTo` in seconds, `fields`, `enrich`, `arbitrage` on the token routes and `token` on the wallet route, checked before the request is sent. `{ fields: 'basic' }` returns the basic page type.
+- `TradeV2`, `BasicTradeV2`, `TradeLegV2`, `TradeFeesV2`, `TradeComputeV2`, `TradeRouteV2`, `TradeTokenV2`, `TradePoolV2`, `WalletIdentityV2`, `ArbitrageV2`, `TradesV2Response`, `BasicTradesV2Response` and the parameter types. Raw amounts are strings.
+- `subscribe.tradesV2.token()`, `.pool()`, `.poolWallet()`, `.wallet()`, `.whale()` and `.kol()` for the `v2:` Datastream rooms, typed as `TradesV2Live` (a full page without cursor fields).
+- `ServiceUnavailableError` (a `DataApiError` with status 503 and `retryAfter`).
+- Trades v2 example.
+
+### Changed
+
+- A listener's `unsubscribe()` now leaves the Datastream room when no other callback listens to it, so the server stops sending it and it is not joined again after a reconnect. A new listener, from `on()` or `stream.on(room)`, joins it again.
+- A 503 from any `Client` method, `getEvents()` and `getPoolEvents()` included, is now a `ServiceUnavailableError`, with `name` `ServiceUnavailableError` and code `SERVICE_UNAVAILABLE`. It is still a `DataApiError` with status 503. `PredictionMarketsClient` is unchanged.
+
+### Fixed
+
+- `retryAfter` is undefined instead of `NaN` when `Retry-After` is not a number of seconds or an HTTP date, and an HTTP date is converted to seconds.
+- Chart docs: hour and longer candles are cut at UTC midnight by default, `timezone` now moves where they start (candle times stay UTC), and `3d` is an interval.
+- `getWalletTrades` documents that the API now sends `nextCursor` as an opaque string. The numeric type is kept for compatibility; pass the value back unchanged.
+
 ## 0.6.0
 
 ### Added

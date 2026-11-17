@@ -23,6 +23,7 @@ import {
   TransferUpdate,
   EnrichedTransferUpdate,
   WhaleMinVolume,
+  TradesV2Live,
 } from './interfaces';
 import {
   type PmExchange,
@@ -128,7 +129,8 @@ interface SubscribeResponse<T = any> {
   /**
    * Register a listener for this subscription
    * @param callback Function to handle incoming data
-   * @returns Object with unsubscribe method
+   * @returns Object with unsubscribe method, which removes the callback and leaves the room
+   * when no other callback is listening to it
    */
   on(callback: (data: T) => void): {
     unsubscribe: () => void;
@@ -216,6 +218,8 @@ class SubscriptionMethods {
   public tx: TransactionSubscriptions;
   public liquidity: LiquiditySubscriptions;
   public transfers: TransferSubscriptions;
+  /** Live trades in the `/v2` format. */
+  public tradesV2: TradesV2Subscriptions;
   public stats: StatsSubscriptions;
   public volume: VolumeSubscriptions;
   public pnl: PnlSubscriptions;
@@ -228,6 +232,7 @@ class SubscriptionMethods {
     this.tx = new TransactionSubscriptions(datastream);
     this.liquidity = new LiquiditySubscriptions(datastream);
     this.transfers = new TransferSubscriptions(datastream);
+    this.tradesV2 = new TradesV2Subscriptions(datastream);
     this.stats = new StatsSubscriptions(datastream);
     this.volume = new VolumeSubscriptions(datastream);
     this.pnl = new PnlSubscriptions(datastream);
@@ -940,6 +945,81 @@ class TransferSubscriptions {
   }
 }
 
+const WHALE_TIERS: WhaleMinVolume[] = [1000, 2500, 5000, 10000];
+
+function requireWhaleTier(minVolume: WhaleMinVolume): void {
+  if (!WHALE_TIERS.includes(minVolume)) {
+    throw new Error(`minVolume must be one of: ${WHALE_TIERS.join(', ')}`);
+  }
+}
+
+/**
+ * Live trades in the `/v2` format. Each message holds the room's new trades, newest first,
+ * with the `tokens`, `pools` and `wallets` maps of a full `/v2` page.
+ */
+class TradesV2Subscriptions {
+  constructor(private ds: Datastream) {}
+
+  /**
+   * Trades of a token across all its pools.
+   * Room: `v2:transaction:{mint}`
+   */
+  token(mint: string): SubscribeResponse<TradesV2Live> {
+    requireAddress(mint, 'mint');
+    return this.ds._subscribe<TradesV2Live>(`v2:transaction:${mint}`);
+  }
+
+  /**
+   * Trades of a token in one pool.
+   * Room: `v2:transaction:{mint}:{pool}`
+   */
+  pool(mint: string, pool: string): SubscribeResponse<TradesV2Live> {
+    requireAddress(mint, 'mint');
+    requireAddress(pool, 'pool');
+    return this.ds._subscribe<TradesV2Live>(`v2:transaction:${mint}:${pool}`);
+  }
+
+  /**
+   * A wallet's trades of a token in one pool, owned or paid for.
+   * Room: `v2:transaction:{mint}:{pool}:{wallet}`
+   */
+  poolWallet(mint: string, pool: string, wallet: string): SubscribeResponse<TradesV2Live> {
+    requireAddress(mint, 'mint');
+    requireAddress(pool, 'pool');
+    requireAddress(wallet, 'wallet');
+    return this.ds._subscribe<TradesV2Live>(`v2:transaction:${mint}:${pool}:${wallet}`);
+  }
+
+  /**
+   * A wallet's trades across every token, owned or paid for.
+   * Room: `v2:wallet:{wallet}`
+   */
+  wallet(wallet: string): SubscribeResponse<TradesV2Live> {
+    requireAddress(wallet, 'wallet');
+    return this.ds._subscribe<TradesV2Live>(`v2:wallet:${wallet}`);
+  }
+
+  /**
+   * Trades of at least `minVolume` USD, each swap once. A trade is sent to every tier it meets.
+   * Room: `v2:transaction:whale:{minVolume}`
+   * @param minVolume `1000` | `2500` | `5000` | `10000`
+   */
+  whale(minVolume: WhaleMinVolume = 1000): SubscribeResponse<TradesV2Live> {
+    requireWhaleTier(minVolume);
+    return this.ds._subscribe<TradesV2Live>(`v2:transaction:whale:${minVolume}`);
+  }
+
+  /**
+   * Trades of the tracked KOL wallets, each swap once; with `minVolume`, only those of at
+   * least that many USD. Room: `v2:transaction:kol` or `v2:transaction:kol:{minVolume}`
+   */
+  kol(minVolume?: WhaleMinVolume): SubscribeResponse<TradesV2Live> {
+    if (minVolume === undefined) return this.ds._subscribe<TradesV2Live>('v2:transaction:kol');
+    requireWhaleTier(minVolume);
+    return this.ds._subscribe<TradesV2Live>(`v2:transaction:kol:${minVolume}`);
+  }
+}
+
 /**
  * Transaction-related subscription methods
  */
@@ -1099,6 +1179,8 @@ export class Datastream extends EventEmitter {
   private reconnectDelayMax: number;
   private randomizationFactor: number;
   private subscribedRooms = new Set<string>();
+  // Rooms left when their last listener unsubscribed; listening again joins them.
+  private leftRooms = new Set<string>();
   private transactions = new Set<string>();
   private autoReconnect: boolean;
   private isConnecting = false;
@@ -1283,7 +1365,8 @@ export class Datastream extends EventEmitter {
     // LP actions have no public event ID; one signature can contain several
     // additions/removals. Enriched rooms must also remain independent of the
     // original notification, including delayed/out-of-order identity lookups.
-    if (room.startsWith('liquidity:') || room.endsWith(':enriched')) {
+    // v2 rooms send each trade once already, in pages with no top-level signature.
+    if (room.startsWith('liquidity:') || room.endsWith(':enriched') || room.startsWith('v2:')) {
       return data;
     }
     const isWhaleKolRoom =
@@ -1618,6 +1701,7 @@ export class Datastream extends EventEmitter {
     }
 
     this.subscribedRooms.clear();
+    this.leftRooms.clear();
     this.transactions.clear();
     this.emit('disconnected', 'all');
   }
@@ -1651,22 +1735,7 @@ export class Datastream extends EventEmitter {
    * @internal Used by SubscriptionMethods
    */
   _subscribe<T = any>(room: string): SubscribeResponse<T> {
-    this.subscribedRooms.add(room);
-
-    if (this.useWorker && this.worker) {
-      this.worker.postMessage({ type: 'subscribe', data: { room } });
-    } else {
-      const socket = room.includes('transaction')
-        ? this.transactionSocket
-        : this.socket;
-
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'join', room }));
-      } else {
-        // If not connected, we'll subscribe when connection is established
-        this.connect();
-      }
-    }
+    this.joinRoom(room);
 
     return {
       room,
@@ -1684,16 +1753,48 @@ export class Datastream extends EventEmitter {
 
         this.on(room, wrappedCallback as any);
 
+        let active = true;
         return {
           unsubscribe: () => {
+            if (!active) return;
+            active = false;
             this.removeListener(room, wrappedCallback as any);
+            // Leave once nothing listens, so the server stops sending the room.
+            if (this.listenerCount(room) === 0) {
+              this.unsubscribe(room);
+              this.leftRooms.add(room);
+            }
           },
         };
       },
     };
   }
 
+  /**
+   * Joins a room now, or when the connection is established
+   */
+  private joinRoom(room: string): void {
+    this.subscribedRooms.add(room);
+    this.leftRooms.delete(room);
+
+    if (this.useWorker && this.worker) {
+      this.worker.postMessage({ type: 'subscribe', data: { room } });
+    } else {
+      const socket = room.includes('transaction')
+        ? this.transactionSocket
+        : this.socket;
+
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'join', room }));
+      } else {
+        // If not connected, we'll subscribe when connection is established
+        this.connect();
+      }
+    }
+  }
+
   public on(event: string | symbol, listener: (...args: any[]) => void): this {
+    this.rejoinLeftRoom(event);
     return super.on(event, listener);
   }
 
@@ -1701,7 +1802,14 @@ export class Datastream extends EventEmitter {
     event: string | symbol,
     listener: (...args: any[]) => void
   ): this {
+    this.rejoinLeftRoom(event);
     return super.once(event, listener);
+  }
+
+  private rejoinLeftRoom(event: string | symbol): void {
+    if (typeof event === 'string' && this.leftRooms.has(event)) {
+      this.joinRoom(event);
+    }
   }
 
   public off(event: string | symbol, listener: (...args: any[]) => void): this {

@@ -1,4 +1,4 @@
-import { DataApiError, RateLimitError } from './data-api';
+import { DataApiError, RateLimitError, parseRetryAfter } from './data-api';
 import type {
   AccountActivityItem,
   BatchCandlesticksResponse,
@@ -173,7 +173,7 @@ export class PredictionMarketsClient {
         }
         if (response.status === 429) {
           const retryAfter = response.headers.get('Retry-After');
-          throw new RateLimitError(errorMessage, retryAfter ? parseInt(retryAfter) : undefined, errorDetails);
+          throw new RateLimitError(errorMessage, parseRetryAfter(retryAfter), errorDetails);
         }
         if (response.status === 503) {
           throw new DataApiError(errorMessage, 503, 'SERVICE_BUSY', errorDetails);

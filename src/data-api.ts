@@ -95,6 +95,10 @@ import {
   KolTokenTradesParams,
   WhaleKolTradesResponse,
   WhaleMinVolume,
+  TokenTradesV2Params,
+  WalletTradesV2Params,
+  TradesV2Response,
+  BasicTradesV2Response,
 } from './interfaces';
 
 import { decodeBinaryEvents } from './event-processor';
@@ -119,6 +123,29 @@ export class RateLimitError extends DataApiError {
     super(message, 429, 'RATE_LIMIT_EXCEEDED', details);
     this.name = 'RateLimitError';
   }
+}
+
+/** 503: briefly unavailable. Retry after `retryAfter` seconds. */
+export class ServiceUnavailableError extends DataApiError {
+  constructor(message: string, public retryAfter?: number, details?: any) {
+    super(message, 503, 'SERVICE_UNAVAILABLE', details);
+    this.name = 'ServiceUnavailableError';
+  }
+}
+
+/**
+ * A `Retry-After` header in seconds, from a number of seconds or an HTTP date.
+ * Undefined when the header is missing or unreadable.
+ * @internal
+ */
+export function parseRetryAfter(header: string | null): number | undefined {
+  const value = header?.trim();
+  if (!value) return undefined;
+  if (/^\d+(\.\d+)?$/.test(value)) return Number(value);
+  // Every HTTP date form starts with the day name; Date.parse alone accepts values such as "-1".
+  if (!/^(mon|tue|wed|thu|fri|sat|sun)/i.test(value)) return undefined;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, Math.ceil((date - Date.now()) / 1000));
 }
 
 export class ValidationError extends DataApiError {
@@ -311,12 +338,16 @@ export class Client {
           if (!options?.disableLogs) {
             console.warn(`Rate limit exceeded for ${endpoint}. Retry after: ${retryAfter || '1'} seconds`);
           }
-          const error = new RateLimitError(errorMessage, retryAfter ? parseInt(retryAfter) : undefined);
+          const error = new RateLimitError(errorMessage, parseRetryAfter(retryAfter));
           // Attach error details if available
           if (errorDetails) {
             (error as any).details = errorDetails;
           }
           throw error;
+        }
+
+        if (response.status === 503) {
+          throw new ServiceUnavailableError(errorMessage, parseRetryAfter(response.headers.get('Retry-After')), errorDetails ?? undefined);
         }
 
         // For all other errors (including 500)
@@ -867,7 +898,8 @@ export class Client {
   /**
    * Get wallet trades
    * @param owner Wallet address
-   * @param cursor Pagination cursor
+   * @param cursor `nextCursor` of the previous page, unchanged. The API sends an opaque string there now;
+   * it is typed as a number for compatibility and is sent as is.
    * @param showMeta Include token metadata
    * @param parseJupiter Parse Jupiter swaps
    * @param hideArb Hide arbitrage transactions
@@ -1151,6 +1183,235 @@ export class Client {
     return this.request<TradeHistoryResponse<TradeEvent>>(`/trades/${tokenAddress}/by-wallet/${owner}${query}`);
   }
 
+  // ======== TRADES V2 ENDPOINTS ========
+
+  /** Validate `/v2` trade options with the server's rules, so a bad request fails before it is sent. */
+  private buildTradesV2Query(input: TokenTradesV2Params & WalletTradesV2Params, scope: 'token' | 'wallet'): string {
+    // Like the API, null and '' mean not set.
+    const params: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(input)) {
+      if (value !== null && value !== undefined && value !== '') params[key] = value;
+    }
+    const query: Record<string, string> = {};
+    const { limit, cursor, sortDirection, timeFrom, timeTo, fields, enrich, arbitrage, token } = params;
+    if (limit !== undefined) {
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 500) {
+        throw new ValidationError('limit must be an integer from 1 to 500');
+      }
+      query.limit = String(limit);
+    }
+    if (cursor !== undefined) {
+      if (typeof cursor !== 'string') throw new ValidationError('cursor must be a string');
+      query.cursor = cursor;
+    }
+    if (sortDirection !== undefined) {
+      // The API reads sortDirection and fields case-insensitively.
+      const sort = typeof sortDirection === 'string' ? sortDirection.toUpperCase() : sortDirection;
+      if (sort !== 'ASC' && sort !== 'DESC') throw new ValidationError('sortDirection must be ASC or DESC');
+      query.sortDirection = sort;
+    }
+    // Seconds only: millisecond timestamps are rejected.
+    const seconds = (name: string, value: unknown) => {
+      if (value === undefined) return undefined;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 4294967295) {
+        throw new ValidationError(`${name} must be a Unix timestamp in seconds (milliseconds are rejected)`);
+      }
+      return value;
+    };
+    const from = seconds('timeFrom', timeFrom);
+    const to = seconds('timeTo', timeTo);
+    if (from !== undefined && to !== undefined && from > to) {
+      throw new ValidationError('timeFrom must be less than or equal to timeTo');
+    }
+    if (from !== undefined) query.time_from = String(from);
+    if (to !== undefined) query.time_to = String(to);
+    if (fields !== undefined) {
+      const choice = typeof fields === 'string' ? fields.toLowerCase() : fields;
+      if (choice !== 'full' && choice !== 'basic') throw new ValidationError('fields must be full or basic');
+      query.fields = choice;
+    }
+    if (enrich !== undefined) {
+      if (enrich !== 'identity') throw new ValidationError('enrich must be identity');
+      query.enrich = enrich;
+    }
+    if (arbitrage !== undefined) {
+      if (scope !== 'token') throw new ValidationError('arbitrage is only available on the token trade routes');
+      if (typeof arbitrage !== 'boolean') throw new ValidationError('arbitrage must be true or false');
+      query.arbitrage = String(arbitrage);
+    }
+    if (token !== undefined) {
+      if (scope !== 'wallet') throw new ValidationError('token is a filter of getWalletTradesV2 only');
+      this.validatePublicKey(token as string, 'token');
+      query.token = token as string;
+    }
+    return this.buildQueryString(query);
+  }
+
+  /**
+   * Follow `nextCursor` while `hasNextPage` is true, through empty pages, refusing a repeated cursor.
+   * A page that gives back the cursor it was sent has reached the newest trades (`ASC`): stop there.
+   * A 503 is retried up to 3 times, so a busy moment does not end a long walk.
+   */
+  private async *paginateTradesV2<T extends { nextCursor: string | null; hasNextPage: boolean }>(
+    start: string | undefined,
+    load: (cursor: string | undefined) => Promise<T>
+  ): AsyncGenerator<T, void, undefined> {
+    let cursor = start || undefined;
+    const seen = new Set<string>(cursor ? [cursor] : []);
+    while (true) {
+      const page = await this.retryUnavailable(() => load(cursor));
+      yield page;
+      const next = page.nextCursor;
+      if (!page.hasNextPage || !next || next === cursor) return;
+      if (seen.has(next)) {
+        throw new DataApiError('Trade pagination returned a cursor it already returned');
+      }
+      seen.add(next);
+      cursor = next;
+    }
+  }
+
+  /** Run `load`, retrying a 503 up to 3 times after `retryAfter` seconds (1 when not sent, at most 30). */
+  private async retryUnavailable<T>(load: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await load();
+      } catch (error) {
+        if (!(error instanceof ServiceUnavailableError) || attempt > 3) throw error;
+        const seconds = Math.min(error.retryAfter ?? 1, 30);
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+      }
+    }
+  }
+
+  /**
+   * Trades of a token across all its pools, newest first by default. Each trade has its
+   * signature, exact position on chain, USD and SOL prices, market cap and trader; full pages
+   * (the default) add both legs with raw amounts, fees, compute and route, plus `pools` and
+   * `wallets` maps. A page can be short or empty with `hasNextPage: true`: use
+   * `iterateTokenTradesV2` or keep following `nextCursor`.
+   * A 503 is a `ServiceUnavailableError` with `retryAfter`.
+   * @param token Token mint
+   * @param params Paging, time range, `fields`, `enrich` and `arbitrage`
+   */
+  async getTokenTradesV2(token: string, params: TokenTradesV2Params & { fields: 'basic' }): Promise<BasicTradesV2Response>;
+  async getTokenTradesV2(token: string, params?: TokenTradesV2Params & { fields?: 'full' }): Promise<TradesV2Response>;
+  async getTokenTradesV2(token: string, params?: TokenTradesV2Params): Promise<TradesV2Response | BasicTradesV2Response>;
+  async getTokenTradesV2(token: string, params: TokenTradesV2Params = {}): Promise<TradesV2Response | BasicTradesV2Response> {
+    this.validatePublicKey(token, 'token');
+    const query = this.buildTradesV2Query(params, 'token');
+    return this.request<TradesV2Response | BasicTradesV2Response>(`/v2/trades/${token}${query}`);
+  }
+
+  /**
+   * Trades of a token in one pool. Same format and options as `getTokenTradesV2`.
+   * @param token Token mint
+   * @param pool Pool address
+   */
+  async getPoolTradesV2(token: string, pool: string, params: TokenTradesV2Params & { fields: 'basic' }): Promise<BasicTradesV2Response>;
+  async getPoolTradesV2(token: string, pool: string, params?: TokenTradesV2Params & { fields?: 'full' }): Promise<TradesV2Response>;
+  async getPoolTradesV2(token: string, pool: string, params?: TokenTradesV2Params): Promise<TradesV2Response | BasicTradesV2Response>;
+  async getPoolTradesV2(token: string, pool: string, params: TokenTradesV2Params = {}): Promise<TradesV2Response | BasicTradesV2Response> {
+    this.validatePublicKey(token, 'token');
+    this.validatePublicKey(pool, 'pool');
+    const query = this.buildTradesV2Query(params, 'token');
+    return this.request<TradesV2Response | BasicTradesV2Response>(`/v2/trades/${token}/${pool}${query}`);
+  }
+
+  /**
+   * A wallet's trades of a token, across all pools: the trades it owns and the ones it paid
+   * the fee for (compare `owner` and `feePayer`). Same format and options as `getTokenTradesV2`.
+   * @param token Token mint
+   * @param wallet Wallet address
+   */
+  async getWalletTokenTradesV2(token: string, wallet: string, params: TokenTradesV2Params & { fields: 'basic' }): Promise<BasicTradesV2Response>;
+  async getWalletTokenTradesV2(token: string, wallet: string, params?: TokenTradesV2Params & { fields?: 'full' }): Promise<TradesV2Response>;
+  async getWalletTokenTradesV2(token: string, wallet: string, params?: TokenTradesV2Params): Promise<TradesV2Response | BasicTradesV2Response>;
+  async getWalletTokenTradesV2(token: string, wallet: string, params: TokenTradesV2Params = {}): Promise<TradesV2Response | BasicTradesV2Response> {
+    this.validatePublicKey(token, 'token');
+    this.validatePublicKey(wallet, 'wallet');
+    const query = this.buildTradesV2Query(params, 'token');
+    return this.request<TradesV2Response | BasicTradesV2Response>(`/v2/trades/${token}/by-wallet/${wallet}${query}`);
+  }
+
+  /**
+   * A wallet's trades of a token in one pool. Same format and options as `getTokenTradesV2`.
+   * @param token Token mint
+   * @param pool Pool address
+   * @param wallet Wallet address
+   */
+  async getWalletPoolTradesV2(token: string, pool: string, wallet: string, params: TokenTradesV2Params & { fields: 'basic' }): Promise<BasicTradesV2Response>;
+  async getWalletPoolTradesV2(token: string, pool: string, wallet: string, params?: TokenTradesV2Params & { fields?: 'full' }): Promise<TradesV2Response>;
+  async getWalletPoolTradesV2(token: string, pool: string, wallet: string, params?: TokenTradesV2Params): Promise<TradesV2Response | BasicTradesV2Response>;
+  async getWalletPoolTradesV2(token: string, pool: string, wallet: string, params: TokenTradesV2Params = {}): Promise<TradesV2Response | BasicTradesV2Response> {
+    this.validatePublicKey(token, 'token');
+    this.validatePublicKey(pool, 'pool');
+    this.validatePublicKey(wallet, 'wallet');
+    const query = this.buildTradesV2Query(params, 'token');
+    return this.request<TradesV2Response | BasicTradesV2Response>(`/v2/trades/${token}/${pool}/${wallet}${query}`);
+  }
+
+  /**
+   * A wallet's trades across every token, or one token with `params.token`: the trades it
+   * owns and the ones it paid the fee for. Same format as `getTokenTradesV2`, without arbitrage.
+   * @param wallet Wallet address
+   * @param params Paging, time range, `fields`, `enrich` and a `token` filter
+   */
+  async getWalletTradesV2(wallet: string, params: WalletTradesV2Params & { fields: 'basic' }): Promise<BasicTradesV2Response>;
+  async getWalletTradesV2(wallet: string, params?: WalletTradesV2Params & { fields?: 'full' }): Promise<TradesV2Response>;
+  async getWalletTradesV2(wallet: string, params?: WalletTradesV2Params): Promise<TradesV2Response | BasicTradesV2Response>;
+  async getWalletTradesV2(wallet: string, params: WalletTradesV2Params = {}): Promise<TradesV2Response | BasicTradesV2Response> {
+    this.validatePublicKey(wallet, 'wallet');
+    const query = this.buildTradesV2Query(params, 'wallet');
+    return this.request<TradesV2Response | BasicTradesV2Response>(`/v2/wallet/${wallet}/trades${query}`);
+  }
+
+  /**
+   * Page through a token's trades with the same options, one page per iteration, until the
+   * last page. Pages can be empty while more remain. Starts from `params.cursor` when given.
+   * A 503 is retried up to 3 times after `retryAfter` seconds. An `ASC` walk stops at the newest
+   * trades: to pick up later ones, start again from the last non-null `nextCursor` and skip
+   * trades you already have, as the last page can come back.
+   */
+  iterateTokenTradesV2(token: string, params: TokenTradesV2Params & { fields: 'basic' }): AsyncGenerator<BasicTradesV2Response, void, undefined>;
+  iterateTokenTradesV2(token: string, params?: TokenTradesV2Params & { fields?: 'full' }): AsyncGenerator<TradesV2Response, void, undefined>;
+  iterateTokenTradesV2(token: string, params?: TokenTradesV2Params): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined>;
+  async *iterateTokenTradesV2(token: string, params: TokenTradesV2Params = {}): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getTokenTradesV2(token, { ...params, cursor }));
+  }
+
+  /** Page through a token's trades in one pool. See `iterateTokenTradesV2`. */
+  iteratePoolTradesV2(token: string, pool: string, params: TokenTradesV2Params & { fields: 'basic' }): AsyncGenerator<BasicTradesV2Response, void, undefined>;
+  iteratePoolTradesV2(token: string, pool: string, params?: TokenTradesV2Params & { fields?: 'full' }): AsyncGenerator<TradesV2Response, void, undefined>;
+  iteratePoolTradesV2(token: string, pool: string, params?: TokenTradesV2Params): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined>;
+  async *iteratePoolTradesV2(token: string, pool: string, params: TokenTradesV2Params = {}): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getPoolTradesV2(token, pool, { ...params, cursor }));
+  }
+
+  /** Page through a wallet's trades of a token. See `iterateTokenTradesV2`. */
+  iterateWalletTokenTradesV2(token: string, wallet: string, params: TokenTradesV2Params & { fields: 'basic' }): AsyncGenerator<BasicTradesV2Response, void, undefined>;
+  iterateWalletTokenTradesV2(token: string, wallet: string, params?: TokenTradesV2Params & { fields?: 'full' }): AsyncGenerator<TradesV2Response, void, undefined>;
+  iterateWalletTokenTradesV2(token: string, wallet: string, params?: TokenTradesV2Params): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined>;
+  async *iterateWalletTokenTradesV2(token: string, wallet: string, params: TokenTradesV2Params = {}): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getWalletTokenTradesV2(token, wallet, { ...params, cursor }));
+  }
+
+  /** Page through a wallet's trades of a token in one pool. See `iterateTokenTradesV2`. */
+  iterateWalletPoolTradesV2(token: string, pool: string, wallet: string, params: TokenTradesV2Params & { fields: 'basic' }): AsyncGenerator<BasicTradesV2Response, void, undefined>;
+  iterateWalletPoolTradesV2(token: string, pool: string, wallet: string, params?: TokenTradesV2Params & { fields?: 'full' }): AsyncGenerator<TradesV2Response, void, undefined>;
+  iterateWalletPoolTradesV2(token: string, pool: string, wallet: string, params?: TokenTradesV2Params): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined>;
+  async *iterateWalletPoolTradesV2(token: string, pool: string, wallet: string, params: TokenTradesV2Params = {}): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getWalletPoolTradesV2(token, pool, wallet, { ...params, cursor }));
+  }
+
+  /** Page through a wallet's trades across every token (or `params.token`). See `iterateTokenTradesV2`. */
+  iterateWalletTradesV2(wallet: string, params: WalletTradesV2Params & { fields: 'basic' }): AsyncGenerator<BasicTradesV2Response, void, undefined>;
+  iterateWalletTradesV2(wallet: string, params?: WalletTradesV2Params & { fields?: 'full' }): AsyncGenerator<TradesV2Response, void, undefined>;
+  iterateWalletTradesV2(wallet: string, params?: WalletTradesV2Params): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined>;
+  async *iterateWalletTradesV2(wallet: string, params: WalletTradesV2Params = {}): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getWalletTradesV2(wallet, { ...params, cursor }));
+  }
+
   // ======== TRANSFER ENDPOINTS ========
 
   /** Validate transfer filters with the server's rules, so a bad request fails before it is sent. */
@@ -1327,7 +1588,8 @@ export class Client {
   // ======== CHART DATA ENDPOINTS ========
 
   /**
-  * Get OHLCV data for a token
+  * Get OHLCV data for a token. Hour and longer candles are cut at UTC midnight, or at the
+  * midnight of `timezone` when set; candle times are UTC either way.
   * @param params Chart parameters as an object or individual parameters
   * @returns OHLCV chart data
   */
@@ -1400,7 +1662,7 @@ export class Client {
   }
 
   /**
-   * Get OHLCV data for a specific token and pool
+   * Get OHLCV data for a specific token and pool. Candles are cut as in `getChartData`.
    * @param params Chart parameters as an object or individual parameters
    * @returns OHLCV chart data for a specific pool
    */
@@ -1723,10 +1985,12 @@ export class Client {
 
     if (!response.ok) {
       if (response.status === 429) {
-        const retryAfter = response.headers.get('Retry-After');
-        throw new RateLimitError(
-          'Rate limit exceeded',
-          retryAfter ? parseInt(retryAfter) : undefined
+        throw new RateLimitError('Rate limit exceeded', parseRetryAfter(response.headers.get('Retry-After')));
+      }
+      if (response.status === 503) {
+        throw new ServiceUnavailableError(
+          `API request failed: ${response.status} ${response.statusText}`,
+          parseRetryAfter(response.headers.get('Retry-After'))
         );
       }
       throw new DataApiError(
@@ -1762,10 +2026,12 @@ export class Client {
 
     if (!response.ok) {
       if (response.status === 429) {
-        const retryAfter = response.headers.get('Retry-After');
-        throw new RateLimitError(
-          'Rate limit exceeded',
-          retryAfter ? parseInt(retryAfter) : undefined
+        throw new RateLimitError('Rate limit exceeded', parseRetryAfter(response.headers.get('Retry-After')));
+      }
+      if (response.status === 503) {
+        throw new ServiceUnavailableError(
+          `API request failed: ${response.status} ${response.statusText}`,
+          parseRetryAfter(response.headers.get('Retry-After'))
         );
       }
       throw new DataApiError(

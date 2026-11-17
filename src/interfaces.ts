@@ -886,7 +886,7 @@ export interface TradesResponse {
 /** Exact history response used by the opt-in trade history methods. */
 export interface TradeHistoryResponse<T extends TradeEvent = TradeEvent> {
   trades: T[];
-  /** Timestamp for swaps; opaque cursor for mixed/LP feeds; null at the end. */
+  /** Number for swaps; opaque cursor for mixed/LP feeds; null at the end. */
   nextCursor?: number | string | null;
   hasNextPage?: boolean;
   sortDirection?: 'ASC' | 'DESC';
@@ -896,6 +896,10 @@ export interface TradeHistoryResponse<T extends TradeEvent = TradeEvent> {
 
 export interface WalletTradesResponse {
   trades: WalletTrade[];
+  /**
+   * Typed as a number since 0.4, but the API now sends an opaque string: pass it back
+   * unchanged as `cursor`. `getWalletTradesV2` returns the same trades with a typed string cursor.
+   */
   nextCursor?: number;
   hasNextPage?: boolean;
 }
@@ -2178,7 +2182,10 @@ export interface ChartDataParams {
   tokenAddress: string;
   /** Pool address (only for pool-specific charts) */
   poolAddress?: string;
-  /** Time interval (e.g., "1s", "1m", "1h", "5h", "1d"). `5h` candles start at 00, 05, 10, 15 and 20 UTC. */
+  /**
+   * Candle interval, e.g. "1s", "1m", "1h", "4h", "1d", "3d". Hour and longer candles are cut at UTC
+   * midnight unless `timezone` is set: `5h` candles start at 00, 05, 10, 15 and 20 UTC.
+   */
   type?: string;
   /** Start time (Unix timestamp in seconds). Without `timeTo`, candles run to now. */
   timeFrom?: number;
@@ -2190,7 +2197,10 @@ export interface ChartDataParams {
   removeOutliers?: boolean;
   /** Dynamically picks the main pool over time for consistent charts (default: true, only applies without pool) */
   dynamicPools?: boolean;
-  /** Timezone for chart data - use "current" for auto-detection or specify timezone (e.g., "PST", "UTC", "America/New_York") */
+  /**
+   * Cut hour and longer candles at this zone's midnight instead of UTC's. An IANA name ("America/New_York")
+   * or an abbreviation ("PST"); "GMT" is UTC. Use "current" for this machine's zone. Candle times stay UTC.
+   */
   timezone?: string | 'current';
   /** Enable live cache for faster response times (default: false) */
   fastCache?: boolean;
@@ -2708,6 +2718,298 @@ export interface WhaleKolTradesResponse {
   sortDirection: 'DESC';
   /** Echoed request filter when the effective threshold is at least $1,000. */
   minVolume?: WhaleMinVolume;
+}
+
+// ======== TRADES V2 ========
+
+/** One side of a v2 swap, with exact amounts. Raw amounts are base-unit strings: they can exceed 2^53. */
+export interface TradeLegV2 {
+  mint: string;
+  decimals: number;
+  /** In whole tokens. */
+  amount: number;
+  amountRaw: string;
+  /** USD price of this mint at the trade; null when it has none. */
+  priceUsd: number | null;
+  /** Other movement of this mint in the transaction beside the swap (rent, tips, a platform fee). */
+  residualRaw: string;
+  /** The owner's balance change in this mint over the transaction: `amountRaw + residualRaw`, negative on `from`. Includes rent and tips, not the network fee. */
+  walletChangeRaw: string;
+}
+
+/** Fees of the whole transaction, repeated on each of its swaps. */
+export interface TradeFeesV2 {
+  /** Network fee in lamports, priority fee included. */
+  txLamports: number;
+  priorityLamports: number;
+  signatures: number;
+  /** Tip paid to a landing service, in lamports. */
+  tipLamports: number;
+  /** e.g. `jito` or `helius-sender`. */
+  tipService: string | null;
+  /** In `platformFeeMint` base units. `'0'` when none was found. */
+  platformFeeRaw: string;
+  platformFeeMint: string | null;
+  /** The app that received the platform fee, e.g. `axiom`. */
+  platformFeeApp: string | null;
+  /** Network fee, tip and platform fee in USD. */
+  totalUsd: number | null;
+}
+
+export interface TradeComputeV2 {
+  unitsConsumed: number;
+  /** null when the transaction set no limit. */
+  unitLimit: number | null;
+  unitPriceMicroLamports: number | null;
+}
+
+export interface TradeRouteV2 {
+  /** Address of the program in `program`. */
+  programId: string | null;
+  router: string | null;
+  /** The mint the trade's price was derived from. */
+  priceMint: string | null;
+  instructionIndex: number;
+  /** Every program the transaction called. */
+  txPrograms: string[];
+}
+
+/** A v2 trade as `fields: 'basic'` returns it. */
+export interface BasicTradeV2 {
+  /** Transaction signature; null when it is not known. */
+  tx: string | null;
+  slot: number;
+  /** Position of the transaction in its block. */
+  txIndex: number;
+  /** Position of the swap in its transaction. */
+  swapIndex: number;
+  /** Block time in Unix milliseconds. Blocks carry whole seconds: order by `slot`, `txIndex`, `swapIndex`. */
+  time: number;
+  /** Buy or sell of `token`. */
+  type: 'buy' | 'sell';
+  /** The trader: `owner`, or `feePayer` when the owner is a program vault. */
+  wallet: string;
+  /** The account whose token balances changed. */
+  owner: string;
+  /** The account that signed and paid the fee. Differs from `owner` on relayed and routed trades. */
+  feePayer: string;
+  /** Mint of the traded token; its metadata is in the page's `tokens`. */
+  token: string;
+  /** Amount of `token`, in whole tokens. */
+  amount: number;
+  priceUsd: number | null;
+  priceSol: number | null;
+  /** `priceUsd` times the token's current supply. */
+  marketCapUsd: number | null;
+  /** Mint of the other side of the swap. */
+  quoteToken: string;
+  quoteAmount: number;
+  quotePriceUsd: number | null;
+  /** 0 when the trade could not be priced. */
+  volumeUsd: number;
+  volumeSol: number | null;
+  solPriceUsd: number | null;
+  /** e.g. `pumpfun-amm`, `meteora-dlmm`, `jupiter`. */
+  program: string;
+  /** The trading app, e.g. `axiom`, `photon`, `gmgn`, when known. */
+  platform: string | null;
+  /** Pools the swap went through, in order. */
+  pools: string[];
+  /** The same transaction also traded this token the other way in the same pool. */
+  roundTrip: boolean;
+  /** Someone other than `owner` paid the transaction fee. */
+  relayed: boolean;
+  /** Priced through another token's USD price, so less exact. */
+  priceEstimated: boolean;
+  /** The pool could not be identified; `pools` may be empty. */
+  noPool: boolean;
+  /** A Token-2022 transfer fee was withheld on this swap. */
+  transferFee: boolean;
+}
+
+/** A v2 trade with its details. Each detail is null when it is not available for the trade. */
+export interface TradeV2 extends BasicTradeV2 {
+  /** What went into the swap. */
+  from: TradeLegV2 | null;
+  /** What came out of the swap. */
+  to: TradeLegV2 | null;
+  fees: TradeFeesV2 | null;
+  compute: TradeComputeV2 | null;
+  route: TradeRouteV2 | null;
+}
+
+/** Token metadata on a `fields: 'basic'` page, current at the time of the request. */
+export interface BasicTradeTokenV2 {
+  name: string | null;
+  symbol: string | null;
+  decimals: number | null;
+  image: string | null;
+  /** Current supply, in whole tokens. */
+  supply: number | null;
+}
+
+export interface TradeTokenV2 extends BasicTradeTokenV2 {
+  uri: string | null;
+  /** At most 2,000 characters. */
+  description: string | null;
+  creator: string | null;
+  createdOn: string | null;
+  twitter: string | null;
+  telegram: string | null;
+  website: string | null;
+}
+
+/** The pool as it is now, not at the time of the trade. */
+export interface TradePoolV2 {
+  /** DEX of the pool. */
+  market: string | null;
+  tokenAddress: string | null;
+  quoteToken: string | null;
+  liquidityUsd: number | null;
+  /** Percentage of LP tokens burned. */
+  lpBurn: number | null;
+  /** Unix milliseconds. */
+  createdAt: number | null;
+}
+
+/** What is known about a wallet. Only known fields are set; current labels, not a snapshot. */
+export type WalletIdentityV2 = TransferIdentity;
+
+export interface ArbitrageSideV2 {
+  mint: string;
+  decimals: number;
+  amount: number;
+  amountRaw: string;
+}
+
+/** One arbitrage transaction: its swaps end in the mint they started with. Never in `trades` or volume. */
+export interface ArbitrageV2 {
+  tx: string;
+  slot: number;
+  txIndex: number;
+  /** Unix milliseconds. */
+  time: number;
+  type: 'arbitrage';
+  wallet: string;
+  traders: string[];
+  feePayer: string;
+  /** The mint the profit is in. */
+  token: string;
+  decimals: number;
+  amountIn: number;
+  amountInRaw: string;
+  amountOut: number;
+  amountOutRaw: string;
+  profit: number;
+  profitRaw: string;
+  /** Profit less the tips, fees and sweeps the traders paid, network fee not counted. Can be negative. */
+  netProfit: number;
+  netProfitRaw: string;
+  profitUsd: number | null;
+  netProfitUsd: number | null;
+  solPriceUsd: number | null;
+  flashLoan: boolean;
+  loss: boolean;
+  legs: Array<{ program: string | null; programId: string; pool: string | null; from: ArbitrageSideV2; to: ArbitrageSideV2 }>;
+  loans: Array<{ programId: string; mint: string; borrowedRaw: string; repaidRaw: string }>;
+  fees: {
+    txLamports: number;
+    tipLamports: number;
+    tipService: string | null;
+    /** SOL sent out beside the swaps. */
+    sideSolOutLamports: number;
+    /** SOL received beside the swaps. */
+    sideSolInLamports: number;
+    /** Profit swept to another wallet. */
+    sweptRaw: string;
+  };
+  compute: TradeComputeV2;
+  txPrograms: string[];
+}
+
+/** Query options shared by every `/v2` trade route. */
+export interface TradesV2Params {
+  /** 1–500; server default 100. */
+  limit?: number;
+  /** `nextCursor` of the previous page, unchanged. Send the same options with it. */
+  cursor?: string;
+  /** Default `DESC` (newest first). */
+  sortDirection?: 'ASC' | 'DESC';
+  /** Unix seconds, inclusive. Milliseconds are rejected. Sent as `time_from`. */
+  timeFrom?: number;
+  /** Unix seconds, inclusive. Milliseconds are rejected. Sent as `time_to`. */
+  timeTo?: number;
+  /** `basic` leaves out trade details, the `pools` map and most token metadata. Default `full`. */
+  fields?: 'full' | 'basic';
+  /** With `fields: 'basic'`, `identity` adds the `wallets` map. Full pages always have it. */
+  enrich?: 'identity';
+}
+
+/** Options for the `/v2/trades/{token}` routes. */
+export interface TokenTradesV2Params extends TradesV2Params {
+  /** Add the arbitrage through this token in the slots the page's trades span. */
+  arbitrage?: boolean;
+}
+
+/** Options for `GET /v2/wallet/{wallet}/trades`. */
+export interface WalletTradesV2Params extends TradesV2Params {
+  /** Only trades of this token mint. */
+  token?: string;
+}
+
+/** Present on token route pages requested with `arbitrage: true`. */
+export interface TradesV2Arbitrage {
+  /** In the page's order, at most 500. Consecutive pages cover their slots with no gap or overlap unless `arbitrageComplete` is false. */
+  arbitrage?: ArbitrageV2[];
+  /** False when the search stopped early. */
+  arbitrageComplete?: boolean;
+  arbitrageFromSlot?: number | null;
+  /** null on a first newest-first page, which searches up to the newest slot. */
+  arbitrageToSlot?: number | null;
+}
+
+interface TradesV2PageFields {
+  /** Pass as `cursor` for the next page; null when there is none. */
+  nextCursor: string | null;
+  /** A page can be short or empty and still have a next page. */
+  hasNextPage: boolean;
+  sortDirection: 'ASC' | 'DESC';
+}
+
+/** A full `/v2` trades page (the default). */
+export interface TradesV2Response extends TradesV2PageFields, TradesV2Arbitrage {
+  trades: TradeV2[];
+  /** Each mint on the page, once, by mint address: traded tokens and quote tokens. */
+  tokens: Record<string, TradeTokenV2>;
+  /** The page's pools, by pool address. */
+  pools: Record<string, TradePoolV2>;
+  /** Known wallets by each trade's `wallet`. */
+  wallets: Record<string, WalletIdentityV2>;
+}
+
+/** A `fields: 'basic'` page: no trade details, no `pools`, and `wallets` only with `enrich: 'identity'`. */
+export interface BasicTradesV2Response extends TradesV2PageFields, TradesV2Arbitrage {
+  trades: BasicTradeV2[];
+  tokens: Record<string, BasicTradeTokenV2>;
+  wallets?: Record<string, WalletIdentityV2>;
+}
+
+/** A trade in a v2 room message: its details are always present. */
+export interface TradeV2Live extends TradeV2 {
+  from: TradeLegV2;
+  to: TradeLegV2;
+  fees: TradeFeesV2;
+  compute: TradeComputeV2;
+  route: TradeRouteV2;
+}
+
+/** A v2 room message: new trades in the format of a full page, without the cursor fields. */
+export interface TradesV2Live {
+  /** Newest first. */
+  trades: TradeV2Live[];
+  tokens: Record<string, TradeTokenV2>;
+  pools: Record<string, TradePoolV2>;
+  wallets: Record<string, WalletIdentityV2>;
 }
 
 // ======== TRANSFERS ========

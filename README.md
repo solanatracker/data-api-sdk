@@ -4,12 +4,13 @@ JavaScript and TypeScript clients for Solana token data, prices, wallets, trades
 
 [API documentation](https://docs.solanatracker.io/) · [Get an API key](https://www.solanatracker.io/account/data-api) · [Examples](./examples/) · [Report an issue](https://github.com/solanatracker/data-api-sdk/issues)
 
-Version **0.6.0** adds wallet transfers (history and live rooms), trade prices in USD, EUR or SOL with market cap, and new search filters. See the [release notes](./CHANGELOG.md).
+Version **0.7.0** adds trades v2: five REST routes and live rooms in a new format with exact amounts, fees, routes and arbitrage, plus `ServiceUnavailableError` for 503s. See the [release notes](./CHANGELOG.md).
 
 ## Contents
 
 - [Installation](#installation)
 - [Quick start](#quick-start)
+- [Trades v2](#trades-v2)
 - [Trades and liquidity](#trades-and-liquidity)
 - [Transfers](#transfers)
 - [Real-time streams](#real-time-streams)
@@ -68,6 +69,51 @@ main().catch(() => {
 
 The following REST snippets reuse `client` and `mint` from this setup inside an async function.
 
+## Trades v2
+
+The `/v2` trade routes return every swap with its signature, exact position on chain (`slot`, `txIndex`, `swapIndex`), USD and SOL prices, market cap and trader. Full pages, the default, add both legs with exact raw amounts and the owner's balance change, fees and tips, compute and route, and list each token, pool and known wallet once in `tokens`, `pools` and `wallets`.
+
+```typescript
+const page = await client.getTokenTradesV2(mint, { limit: 100 });
+
+for (const trade of page.trades) {
+  console.log(trade.type, trade.amount, page.tokens[trade.token]?.symbol, trade.volumeUsd,
+    page.wallets[trade.wallet]?.name ?? trade.wallet, trade.from?.walletChangeRaw);
+}
+
+// The last hour, oldest first. A page can be empty while more remain.
+const timeFrom = Math.floor(Date.now() / 1000) - 3600;
+for await (const next of client.iterateTokenTradesV2(mint, { fields: 'basic', sortDirection: 'ASC', timeFrom })) {
+  console.log(next.trades.length, next.hasNextPage);
+}
+```
+
+- `getTokenTradesV2(mint, options)`: across a token's pools. `getPoolTradesV2(mint, pool, options)`: one pool.
+- `getWalletTokenTradesV2(mint, wallet, options)` and `getWalletPoolTradesV2(mint, pool, wallet, options)`: one wallet's trades of a token.
+- `getWalletTradesV2(wallet, options)`: one wallet across every token; `token` narrows it to one mint.
+- Each has an `iterate…` twin that follows `nextCursor` until `hasNextPage` is false and retries a `503` up to 3 times after `retryAfter`.
+- An `ASC` walk stops at the newest trades. To pick up later trades, start again from the last `nextCursor` that was not null and skip trades you already have, as the last page can come back. `slot`, `txIndex`, `swapIndex` and `type` identify a trade.
+
+Options: `limit` (1–500, default 100), `cursor`, `sortDirection` (`DESC` by default), `timeFrom`/`timeTo` (Unix seconds, sent as `time_from`/`time_to`; milliseconds are rejected), `fields` (`full` or `basic`), `enrich: 'identity'` (the `wallets` map on basic pages) and, on the four token routes, `arbitrage: true`. The SDK checks them and throws a `ValidationError` before sending an invalid request.
+
+- `fields: 'basic'` leaves out `from`, `to`, `fees`, `compute`, `route` and `pools`, and returns the `BasicTradesV2Response` type.
+- A wallet matches the trades it owns and the ones it paid the fee for: compare `owner` and `feePayer`. `wallet` is the trader.
+- Raw amounts (`amountRaw`, `walletChangeRaw`, `platformFeeRaw`) are strings. Detail objects are `null` when a trade has none.
+- `arbitrage: true` adds `arbitrage`, `arbitrageComplete`, `arbitrageFromSlot` and `arbitrageToSlot`: arbitrage through the token in the slots the page's trades span. Arbitrage is never in `trades` or volume.
+- Cursors from the `/trades` routes do not work on the `/v2` routes.
+
+### Live trades v2
+
+With a `Datastream` (see [Real-time streams](#real-time-streams)):
+
+```typescript
+stream.subscribe.tradesV2.token(mint).on((update) => {
+  for (const trade of update.trades) console.log(trade.type, trade.volumeUsd, update.tokens[trade.token]?.symbol);
+});
+```
+
+`tradesV2.token(mint)`, `.pool(mint, pool)`, `.poolWallet(mint, pool, wallet)`, `.wallet(wallet)`, `.whale(minVolume?)` and `.kol(minVolume?)` join the `v2:` rooms. Each message is a full page of new trades, newest first, with its own `tokens`, `pools` and `wallets` maps and no cursor. The minimum is `1000`, `2500`, `5000` or `10000` USD: `1000` by default on `.whale()`, and on `.kol()` all KOL trades when left out. See the [trades v2 example](./examples/trades-v2.ts).
+
 ## Trades and liquidity
 
 Use the history methods to retrieve swaps, liquidity additions and removals, or both in one ordered feed:
@@ -121,7 +167,7 @@ Set `events` to `'trades'` (the default), `'liquidity'`, or `'all'`. The result 
 
 ### Cursors and exact amounts
 
-Mixed and liquidity feeds use opaque string cursors; swaps use timestamp cursors. Pass `nextCursor` back unchanged and keep the same scope, event mode, and sort direction. A final cursor can be `null`.
+Mixed and liquidity feeds use opaque string cursors; swaps use numeric cursors. Pass `nextCursor` back unchanged and keep the same scope, event mode, and sort direction. A final cursor can be `null`.
 
 Liquidity rows contain `pool`, `program`, `programId`, `instruction`, `slot`, `time` in milliseconds, `amountBasis`, and `tokens[]`. Each token's `amount` and `amountRaw` are **strings**: preserve them to avoid precision loss. Optional `feeAmountRaw` and `transferredAmountRaw` preserve transfer details. `amountBasis: 'transfer'` describes gross transfers before Token-2022 withholding; `'principal'` separates principal from fees or internal reallocations. LP rows have no swap price, volume, or PnL fields.
 
@@ -206,15 +252,15 @@ const liquidityListener = liquidity.on((event) => {
 process.once('SIGINT', () => {
   swapListener.unsubscribe();
   liquidityListener.unsubscribe();
-  stream.unsubscribe(swaps.room);
-  stream.unsubscribe(liquidity.room);
   stream.disconnect();
 });
 ```
 
 The example disables automatic reconnection for a bounded connection lifecycle. By default, `autoReconnect` is `true`; its delay settings are `reconnectDelay` (2,500 ms), `reconnectDelayMax` (4,500 ms), and `randomizationFactor` (0.5). Browser worker support is available through `useWorker` and an optional `workerUrl`. See [`DatastreamConfig`](./src/datastream.ts) for the complete configuration.
 
-Calling the listener's `unsubscribe()` removes that callback. Calling `stream.unsubscribe(room)` leaves the server room; `disconnect()` closes the connection and clears subscriptions.
+Calling the listener's `unsubscribe()` removes that callback and leaves the server room once no other callback listens to it; a new `on()` or `stream.on(room)` listener joins it again. Calling `stream.unsubscribe(room)` leaves the room at once, and `disconnect()` closes the connection and clears subscriptions.
+
+`subscribe.token(address)` and `subscribe.tx.wallet(address)` join their own room as soon as they are called. If you only listen to a chained room such as `.primary()`, leave the base room with `stream.unsubscribe(room)`.
 
 ### Liquidity and identity subscriptions
 
@@ -246,7 +292,7 @@ For the complete method list, see [`Client`](./src/data-api.ts), [`PredictionMar
 
 - **Tokens and discovery:** token details, holders, deployers, search, trending, and launch stages. [Token examples](./examples/tokens.ts) · [Bundlers](./examples/bundlers.ts)
 - **Prices and charts:** current and historical prices, batch prices, OHLCV, and holder charts. [Prices](./examples/prices.ts) · [Charts](./examples/charts.ts)
-- **Wallets and trades:** balances, portfolio data, transfers, swaps, and scoped activity history. [Wallets](./examples/wallets.ts) · [Transfers](./examples/transfers.ts) · [Trades](./examples/trades.ts) · [Liquidity](./examples/liquidity.ts)
+- **Wallets and trades:** balances, portfolio data, transfers, swaps, and scoped activity history. [Wallets](./examples/wallets.ts) · [Transfers](./examples/transfers.ts) · [Trades v2](./examples/trades-v2.ts) · [Trades](./examples/trades.ts) · [Liquidity](./examples/liquidity.ts)
 - **PnL v2:** KOL leaderboards, token traders, wallet analytics, positions, and batch lookups. [REST](./examples/pnl-v2.ts) · [Streams](./examples/pnl-v2-datastream.ts)
 - **Jupiter DCA:** programs, orders, token flows, buyers, sellers, users, and pairs. [REST](./examples/dca.ts) · [Streams](./examples/dca-datastream.ts)
 - **Market activity:** token/pool stats, Lighthouse market summaries, whale trades, and KOL trades. [Stats](./examples/stats.ts) · [Lighthouse](./examples/lighthouse.ts) · [Whale/KOL feeds](./examples/whale-kol.ts)
@@ -313,6 +359,7 @@ REST methods reject with typed errors. Check subclasses before `DataApiError`:
 import {
   DataApiError,
   RateLimitError,
+  ServiceUnavailableError,
   ValidationError,
 } from '@solana-tracker/data-api';
 
@@ -321,6 +368,8 @@ try {
 } catch (error) {
   if (error instanceof RateLimitError) {
     console.error('Rate limited; retry after', error.retryAfter, 'seconds');
+  } else if (error instanceof ServiceUnavailableError) {
+    console.error('Unavailable; retry after', error.retryAfter, 'seconds');
   } else if (error instanceof ValidationError) {
     console.error('Invalid request parameters');
   } else if (error instanceof DataApiError) {
@@ -331,11 +380,11 @@ try {
 }
 ```
 
-`DataApiError` exposes `message`, optional `status`, `code`, and `details`. `RateLimitError.retryAfter` can be undefined. The REST client does not automatically retry requests; apply your own bounded retry policy. Stream failures use the `error` event.
+`DataApiError` exposes `message`, optional `status`, `code`, and `details`. On `Client`, a `503` is a `ServiceUnavailableError` (status 503, code `SERVICE_UNAVAILABLE`); `PredictionMarketsClient` keeps a `DataApiError` with code `SERVICE_BUSY`. `retryAfter` is in seconds and is undefined when the API does not send it. The REST client does not retry requests, except that the trades v2 iterators retry a `503` up to 3 times; apply your own bounded retry policy elsewhere. Stream failures use the `error` event.
 
 ## Compatibility
 
-The new activity API is opt-in. Existing `getTokenTrades`, `getPoolTrades`, `getUserTokenTrades`, and `getUserPoolTrades` retain their positional signatures, request serialization, and swaps-only behavior. `TradesResponse` keeps its legacy numeric cursor type; new history methods use `TradeHistoryResponse` with numeric, string, or null cursors.
+The new activity API is opt-in. Existing `getTokenTrades`, `getPoolTrades`, `getUserTokenTrades`, and `getUserPoolTrades` retain their positional signatures, request serialization, and swaps-only behavior. `TradesResponse` keeps its legacy numeric cursor type; new history methods use `TradeHistoryResponse` with numeric, string, or null cursors. `getWalletTrades` and `WalletTradesResponse` also keep a numeric cursor type, but the API now sends an opaque string there: pass `nextCursor` back unchanged, or use `getWalletTradesV2`.
 
 Compatibility checks pass against the published 0.3.1, 0.3.2, and 0.4.0 packages. Earlier releases had migration changes before this update, including the removal of 0.3.0's PnL wallet status/refresh methods; see the [release notes](./CHANGELOG.md#compatibility).
 
