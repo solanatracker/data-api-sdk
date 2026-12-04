@@ -337,16 +337,38 @@ export interface EnrichedTokenPnl {
   holdTimeSecs: number | null;
 }
 
+/** One enrichment of the holder routes. `age` is when each holder was first funded and by whom. */
+export type HolderEnrichModule = 'identity' | 'walletPnl' | 'age';
+
+/** `enrich` of the holder routes: one module, several (a list or joined by commas), or `all` (`*`). */
+export type HolderEnrich =
+  | HolderEnrichModule
+  | 'identity,walletPnl'
+  | 'identity,age'
+  | 'walletPnl,age'
+  | 'identity,walletPnl,age'
+  | 'all'
+  | '*'
+  | HolderEnrichModule[];
+
+/** What `enrich` adds to a holder. Each field is absent unless its module was asked for. */
+export interface HolderEnrichment {
+  /** With `walletPnl`. */
+  pnl?: {
+    wallet?: PnlV2WalletLifetimePnl;
+    token?: EnrichedTokenPnl;
+  };
+  /** With `identity`. */
+  identity?: PnlV2Identity | null;
+  /** With `age`: the holder's first incoming transfer and its funder, as in `getWalletOverviewV2`. Null when unknown. */
+  age?: WalletV2Age | null;
+}
+
 export interface TokenHoldersResponse {
   total: number;
+  /** The modules applied; absent without `enrich`. */
   enrich?: string[];
-  accounts: (Holder & {
-    pnl?: {
-      wallet?: PnlV2WalletLifetimePnl;
-      token?: EnrichedTokenPnl;
-    };
-    identity?: PnlV2Identity | null;
-  })[];
+  accounts: (Holder & HolderEnrichment)[];
 }
 
 export interface AthPrice {
@@ -1317,6 +1339,12 @@ export interface PnlV2IdentityExchange {
   name: string | null;
 }
 
+/** An exchange label with its logo. Separate from `PnlV2IdentityExchange` so that type's keys stay unchanged. */
+export interface IdentityExchange extends PnlV2IdentityExchange {
+  /** The exchange's logo; absent when the label names no known exchange. */
+  image?: string;
+}
+
 /** Primary `.sol` domain from Ridge (Solscan-style domain label). */
 export interface PnlV2IdentitySns {
   domain: string;
@@ -1343,7 +1371,7 @@ export interface PnlV2Identity {
   developer?: PnlV2IdentityDeveloper;
   hacker?: PnlV2IdentityHacker;
   spamDusting?: PnlV2IdentitySpamDusting;
-  exchange?: PnlV2IdentityExchange;
+  exchange?: IdentityExchange;
 }
 
 export interface PnlV2WalletLifetimePnl {
@@ -2230,6 +2258,33 @@ export interface PaginatedTokenHoldersResponse {
   limit: number;
 }
 
+/** Options of `getTokenHoldersPaginated`. */
+export interface TokenHoldersPaginatedParams {
+  /** Holders per page, 1 to 5000 (default 1000). At most 1000 with `enrich`; the response's `limit` is the size used. */
+  limit?: number;
+  /** `cursor` of the previous page. */
+  cursor?: string;
+  /** Adds identity, PnL or wallet age to each holder. */
+  enrich?: HolderEnrich;
+}
+
+/**
+ * A page of `getTokenHoldersPaginated` called with options. Separate from
+ * `PaginatedTokenHoldersResponse` so that type's keys stay unchanged.
+ */
+export interface TokenHoldersPageResponse {
+  total: number;
+  /** Each holder, with the fields `enrich` adds. */
+  accounts: (PaginatedHolder & HolderEnrichment)[];
+  /** Pass as `cursor` for the next page; null on the last one. */
+  cursor: string | null;
+  hasMore: boolean;
+  /** The page size used. */
+  limit: number;
+  /** The modules applied; absent without `enrich`. */
+  enrich?: string[];
+}
+
 // ============================================================================
 // Jupiter DCA (Recurring Orders)
 // ============================================================================
@@ -3010,6 +3065,303 @@ export interface TradesV2Live {
   tokens: Record<string, TradeTokenV2>;
   pools: Record<string, TradePoolV2>;
   wallets: Record<string, WalletIdentityV2>;
+}
+
+// ======== WALLET V2 ========
+
+/** Category of a DeFi position, and of a platform service. */
+export type WalletV2PositionCategory = 'liquidity' | 'lending' | 'staking' | 'leverage' | 'orders' | 'rewards' | 'other';
+
+/** A move over a period. Both are null when it is not known, never 0 for unknown. */
+export interface WalletV2Change {
+  usd: number | null;
+  /** Percent number: 6.99 is 6.99%. */
+  percent: number | null;
+}
+
+/** The pool a token's price comes from: the most liquid pool with a recent, reliable price. */
+export interface WalletV2Market {
+  pool: string;
+  /** e.g. `raydium`, `orca`, `meteora-dlmm`, `pumpfun-amm`. */
+  market: string | null;
+  /** Mint the token trades against in the pool. */
+  quoteToken: string | null;
+  liquidityUsd: number | null;
+  volume24hUsd: number | null;
+  /** Buys in the pool since it was first seen. */
+  buys: number | null;
+  sells: number | null;
+  /** Percent of the pool's LP tokens that are burned. */
+  lpBurn: number | null;
+  /** Unix milliseconds. */
+  createdAt: number | null;
+  /** Who can mint more of the token; null when nobody can. */
+  mintAuthority: string | null;
+  freezeAuthority: string | null;
+}
+
+/** A token held in the wallet, one row per mint. Money is USD; a value that is not known is null. */
+export interface WalletV2Holding {
+  mint: string;
+  /** True on the wallet's SOL balance row, which has the wrapped SOL mint. Wrapped SOL in a token account is its own row. */
+  native: boolean;
+  /** Whole tokens, over all of the wallet's accounts for the mint. Do not divide by decimals. */
+  amount: number;
+  /** Null when the token has no usable price; it is then in no total and sorts last. */
+  priceUsd: number | null;
+  usd: number | null;
+  change24h: WalletV2Change;
+  /** Yearly yield in percent for yield-bearing tokens (liquid staking tokens, JLP); null for other tokens. */
+  apy: number | null;
+  yearlyUsd: number | null;
+  priceSol: number | null;
+  /** `priceUsd` times the token's supply. */
+  marketCapUsd: number | null;
+  /** Null when the token is priced another way (for example a liquid staking token by its exchange rate) or has no price. */
+  market: WalletV2Market | null;
+}
+
+/** A row of `getWalletTokensV2`, with the token accounts that hold it. */
+export interface WalletV2Token extends WalletV2Holding {
+  /** The token accounts that hold it; the wallet itself on the native row. */
+  accounts: string[];
+}
+
+/** A token in a position. */
+export interface WalletV2Asset {
+  mint: string;
+  /** A borrowed asset is a debt. */
+  role: 'supplied' | 'borrowed' | 'liquidity' | 'staked';
+  /** Whole tokens, never negative. */
+  amount: number;
+  priceUsd: number | null;
+  /** Negative for a borrowed asset, so the assets add up to the position's `usd`. */
+  usd: number | null;
+  /** Percent a year of this asset alone; a positive cost for a borrowed asset. Null when the platform gives no rate per asset. */
+  apy: number | null;
+  /** Negative for a borrowed asset. */
+  yearlyUsd: number | null;
+}
+
+/** A token that can be claimed. */
+export interface WalletV2Reward {
+  mint: string;
+  /** Whole tokens. */
+  amount: number;
+  priceUsd: number | null;
+  usd: number | null;
+}
+
+/** One DeFi position. Money is USD; `apy` and `healthPercent` are percent numbers. */
+export interface WalletV2Position {
+  /** Stable for the life of the position: `<platform>-<service>-<address>`. */
+  id: string;
+  /** Platform id, as in `getPortfolioPlatformsV2`. */
+  platform: string;
+  /** Service id of that platform. */
+  service: string;
+  category: WalletV2PositionCategory;
+  /** The service's name, for display: `Kamino Vault`. */
+  name: string;
+  /** On-chain address of the position. */
+  address: string;
+  /** Supplied minus borrowed. Claimable rewards are not in it. Null when an asset has no usable price. */
+  usd: number | null;
+  /** Yearly return in percent at today's rates, after borrowing costs. Can be very negative on leveraged positions. Null when no rate is known. */
+  apy: number | null;
+  yearlyUsd: number | null;
+  /** USD of `claimable`. Net worth counts `usd + claimableUsd`. */
+  claimableUsd: number;
+  /** Loans: 100 is no debt, 0 is liquidation. Not a health factor. */
+  healthPercent: number | null;
+  /** Concentrated liquidity: whether the price is inside the position's range. */
+  inRange: boolean | null;
+  assets: WalletV2Asset[];
+  /** Rewards and fees that can be claimed now. */
+  claimable: WalletV2Reward[];
+  /** Logo of the platform. */
+  image: string | null;
+}
+
+/** When the wallet received its first incoming transfer (its first funding). */
+export interface WalletV2Age {
+  /** Unix seconds of the block of the first transfer. */
+  unix: number;
+  /** The first incoming transfer. Unknown fields are null. */
+  transfer: {
+    signature: string | null;
+    slot: number | null;
+    /** `sol` or `spl`. */
+    transferType: string | null;
+    direction: string | null;
+    from: string | null;
+    fromOwner: string | null;
+    to: string | null;
+    toOwner: string | null;
+    /** Null for SOL. */
+    mint: string | null;
+    /** Raw units as an integer string. */
+    amount: string | null;
+    decimals: number | null;
+    uiAmount: number | null;
+    uiAmountString: string | null;
+  };
+  /** The wallet that sent the first transfer; null when not known or the wallet itself. */
+  funder: { wallet: string; identity: WalletIdentityV2 | null } | null;
+}
+
+export interface WalletV2BreakdownCategory {
+  /** `holdings` is the tokens in the wallet, `claimable` the rewards that can be claimed; the others are positions. */
+  id: 'holdings' | WalletV2PositionCategory | 'claimable';
+  usd: number;
+  /** Percent of net worth. */
+  percent: number;
+}
+
+export interface WalletV2BreakdownPlatform {
+  /** Platform id; `wallet` is the tokens held in the wallet. */
+  id: string;
+  name: string;
+  /** Positions plus their claimable rewards. */
+  usd: number;
+  percent: number;
+  /** Null when nothing there has a rate. */
+  yearlyUsd: number | null;
+  image: string | null;
+}
+
+/** `GET /v2/wallet/{wallet}`. */
+export interface WalletV2Overview {
+  wallet: string;
+  identity: WalletIdentityV2 | null;
+  /** Null when unknown. */
+  age: WalletV2Age | null;
+  /** Solana slot the data was fetched at. */
+  slot: number;
+  /** When the data was fetched, in Unix milliseconds. */
+  updatedAt: number;
+  netWorth: {
+    /** Total value in USD: priced tokens, DeFi positions and claimable rewards. */
+    usd: number;
+    /** The same net worth counted in SOL; null without a SOL price. */
+    sol: number | null;
+    /** Today's amounts at the prices of 24 hours ago against today's prices. */
+    change24h: WalletV2Change;
+  };
+  /** Each list adds up to `netWorth.usd`. */
+  breakdown: {
+    categories: WalletV2BreakdownCategory[];
+    platforms: WalletV2BreakdownPlatform[];
+  };
+  /** What the wallet earns in a year at today's rates: interest and rewards, minus borrowing costs. */
+  yield: {
+    /** Null when nothing has a rate, which is not 0. */
+    yearlyUsd: number | null;
+    /** Over `earningUsd`, not net worth. */
+    apy: number | null;
+    earningUsd: number;
+  };
+  claimable: { usd: number };
+  /** The 10 largest priced holdings, largest first. */
+  topHoldings: WalletV2Holding[];
+  counts: { holdings: number; positions: number; platforms: number };
+  /** Metadata of each mint in `topHoldings`. */
+  tokens: Record<string, TradeTokenV2>;
+}
+
+interface WalletV2PageFields {
+  wallet: string;
+  slot: number;
+  /** When the data was fetched, in Unix milliseconds. Fetch all pages within about 2 minutes, or rows can shift between pages. */
+  updatedAt: number;
+  /** Pass as `cursor` for the next page; null when there is none. */
+  nextCursor: string | null;
+  hasNextPage: boolean;
+}
+
+/** `GET /v2/wallet/{wallet}/tokens`. */
+export interface WalletV2TokensResponse extends WalletV2PageFields {
+  holdings: WalletV2Token[];
+  /** Metadata of each mint on the page, once. */
+  tokens: Record<string, TradeTokenV2>;
+}
+
+/** `GET /v2/wallet/{wallet}/positions`. */
+export interface WalletV2PositionsResponse extends WalletV2PageFields {
+  positions: WalletV2Position[];
+  /** Metadata of each mint in the page's assets and rewards, once. */
+  tokens: Record<string, TradeTokenV2>;
+}
+
+export interface WalletV2ChartPoint {
+  /** Unix milliseconds, start of the hour or day (UTC). */
+  time: number;
+  usd: number;
+  sol: number | null;
+  /** False on older points that count tokens only, without DeFi positions: their `usd` can't be compared with full points. */
+  includesPositions: boolean;
+  /** Percent from the point before; null on the first point and on the step from tokens only to positions. */
+  changePercent: number | null;
+}
+
+/** `GET /v2/wallet/{wallet}/chart`. */
+export interface WalletV2ChartResponse {
+  wallet: string;
+  interval: '1h' | '1d';
+  /** The last point against the points a day and 30 days before it. */
+  change: { '24h': WalletV2Change; '30d': WalletV2Change };
+  points: WalletV2ChartPoint[];
+}
+
+export interface PortfolioPlatformV2 {
+  id: string;
+  name: string;
+  image: string | null;
+  website: string | null;
+  services: Array<{ id: string; name: string; category: WalletV2PositionCategory }>;
+  /** `live`: positions are returned. `not_indexed`: listed, but positions are not returned yet. `unavailable`: temporarily not returned. */
+  status: 'live' | 'not_indexed' | 'unavailable';
+}
+
+/** `GET /v2/portfolio/platforms`. */
+export interface PortfolioPlatformsV2Response {
+  platforms: PortfolioPlatformV2[];
+}
+
+interface WalletV2PageParams {
+  /** 1 or more; the API returns at most 500. Server default 100. */
+  limit?: number;
+  /** `nextCursor` of the previous page, unchanged. Send the same sort, direction and filters with it. */
+  cursor?: string;
+  /** Default `DESC` (largest first). Rows without a value come last either way. */
+  sortDirection?: 'ASC' | 'DESC';
+}
+
+/** Options for `getWalletTokensV2`. */
+export interface WalletTokensV2Params extends WalletV2PageParams {
+  /** Default `value` (USD). `change24h` sorts by the 24-hour price change in percent. */
+  sort?: 'value' | 'amount' | 'change24h';
+  /** Only tokens worth at least this many USD; leaves out tokens without a price. */
+  minValue?: number;
+}
+
+/** Options for `getWalletPositionsV2`. */
+export interface WalletPositionsV2Params extends WalletV2PageParams {
+  /** A platform id from `getPortfolioPlatformsV2`, e.g. `kamino`. */
+  platform?: string;
+  category?: WalletV2PositionCategory;
+}
+
+/** Options for `getWalletChartV2`. */
+export interface WalletChartV2Params {
+  /** `1d` (default): up to 5 years, 365 days by default. `1h`: up to 90 days, 7 days by default. */
+  interval?: '1h' | '1d';
+  /** Unix seconds, inclusive. Milliseconds are rejected. Sent as `time_from`. */
+  timeFrom?: number;
+  /** Unix seconds, inclusive; now by default. Sent as `time_to`. */
+  timeTo?: number;
+  /** `true`: only points that include DeFi positions, leaving out older tokens-only points. */
+  includesPositions?: boolean;
 }
 
 // ======== TRANSFERS ========

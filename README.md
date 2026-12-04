@@ -4,12 +4,13 @@ JavaScript and TypeScript clients for Solana token data, prices, wallets, trades
 
 [API documentation](https://docs.solanatracker.io/) · [Get an API key](https://www.solanatracker.io/account/data-api) · [Examples](./examples/) · [Report an issue](https://github.com/solanatracker/data-api-sdk/issues)
 
-Version **0.7.0** adds trades v2: five REST routes and live rooms in a new format with exact amounts, fees, routes and arbitrage, plus `ServiceUnavailableError` for 503s. See the [release notes](./CHANGELOG.md).
+Version **0.8.0** adds wallet v2: a wallet's net worth, tokens, DeFi positions on more than 100 platforms and net worth history, plus wallet age on token holders. Version 0.7.0 added trades v2. See the [release notes](./CHANGELOG.md).
 
 ## Contents
 
 - [Installation](#installation)
 - [Quick start](#quick-start)
+- [Wallet v2](#wallet-v2)
 - [Trades v2](#trades-v2)
 - [Trades and liquidity](#trades-and-liquidity)
 - [Transfers](#transfers)
@@ -68,6 +69,31 @@ main().catch(() => {
 `Client` defaults to `https://data.solanatracker.io`. Set `baseUrl` in the constructor when using another authorized Data API host. The client sends the API key to that host in the `x-api-key` header.
 
 The following REST snippets reuse `client` and `mint` from this setup inside an async function.
+
+## Wallet v2
+
+What a wallet holds and earns: its tokens and its DeFi positions (lending, liquidity, staking, leverage, orders, rewards), valued in USD and SOL, with yield, claimable rewards and net worth history.
+
+```typescript
+const overview = await client.getWalletOverviewV2(wallet);
+console.log(overview.netWorth.usd, overview.netWorth.change24h.percent, overview.yield.apy);
+for (const row of overview.breakdown.platforms) console.log(row.name, row.usd, row.percent);
+
+for await (const page of client.iterateWalletPositionsV2(wallet, { category: 'lending' })) {
+  for (const position of page.positions) {
+    console.log(position.name, position.usd, position.apy, position.healthPercent, position.claimableUsd);
+  }
+}
+```
+
+- `getWalletOverviewV2(wallet)`: net worth with the 24-hour change, the split by category and by platform, yield, claimable rewards, the 10 largest holdings, identity and when the wallet was first funded.
+- `getWalletTokensV2(wallet, options)`: every token, one row per mint, with price, value, 24-hour change, market cap and the pool it is priced from. Options: `sort` (`value`, `amount` or `change24h`), `minValue` in USD, `limit`, `cursor`, `sortDirection`.
+- `getWalletPositionsV2(wallet, options)`: DeFi positions with their assets, `apy`, `yearlyUsd`, `healthPercent`, `inRange` and claimable rewards. Options: `platform`, `category`, `limit`, `cursor`, `sortDirection`.
+- `getWalletChartV2(wallet, options)`: net worth per day (`interval: '1d'`, up to 5 years) or hour (`'1h'`, up to 90 days), with the 24-hour and 30-day change. `timeFrom`/`timeTo` are Unix seconds; `includesPositions: true` leaves out older points that count tokens only.
+- `getPortfolioPlatformsV2()`: the supported platforms, with their services, logo, website and status.
+- `iterateWalletTokensV2` and `iterateWalletPositionsV2` follow `nextCursor` and retry a `503` up to 3 times after `retryAfter`. A cursor continues only the sort, direction and filters it came from.
+
+Percentages are plain numbers (`6.99` means 6.99%). If a platform can't be loaded at the moment, it is left out of the totals and the request still succeeds. Options are checked before the request is sent. See the [wallet v2 example](./examples/wallet-v2.ts).
 
 ## Trades v2
 
@@ -292,7 +318,7 @@ For the complete method list, see [`Client`](./src/data-api.ts), [`PredictionMar
 
 - **Tokens and discovery:** token details, holders, deployers, search, trending, and launch stages. [Token examples](./examples/tokens.ts) · [Bundlers](./examples/bundlers.ts)
 - **Prices and charts:** current and historical prices, batch prices, OHLCV, and holder charts. [Prices](./examples/prices.ts) · [Charts](./examples/charts.ts)
-- **Wallets and trades:** balances, portfolio data, transfers, swaps, and scoped activity history. [Wallets](./examples/wallets.ts) · [Transfers](./examples/transfers.ts) · [Trades v2](./examples/trades-v2.ts) · [Trades](./examples/trades.ts) · [Liquidity](./examples/liquidity.ts)
+- **Wallets and trades:** balances, portfolio data, transfers, swaps, and scoped activity history. [Wallets](./examples/wallets.ts) · [Wallet v2](./examples/wallet-v2.ts) · [Transfers](./examples/transfers.ts) · [Trades v2](./examples/trades-v2.ts) · [Trades](./examples/trades.ts) · [Liquidity](./examples/liquidity.ts)
 - **PnL v2:** KOL leaderboards, token traders, wallet analytics, positions, and batch lookups. [REST](./examples/pnl-v2.ts) · [Streams](./examples/pnl-v2-datastream.ts)
 - **Jupiter DCA:** programs, orders, token flows, buyers, sellers, users, and pairs. [REST](./examples/dca.ts) · [Streams](./examples/dca-datastream.ts)
 - **Market activity:** token/pool stats, Lighthouse market summaries, whale trades, and KOL trades. [Stats](./examples/stats.ts) · [Lighthouse](./examples/lighthouse.ts) · [Whale/KOL feeds](./examples/whale-kol.ts)
@@ -315,9 +341,13 @@ console.log(results.data);
 
 const holders = await client.getTokenHolders(mint, 'all');
 console.log(holders.accounts);
+
+// Every holder, 1,000 a page, with the date each wallet was first funded and by whom.
+const page = await client.getTokenHoldersPaginated(mint, { limit: 1000, enrich: 'age' });
+for (const holder of page.accounts) console.log(holder.wallet, holder.age?.unix, holder.age?.funder?.wallet);
 ```
 
-Search supports market and launchpad arrays, distribution and risk filters, social filters, and cursor pagination. `quoteToken` takes mints or symbols (`['SOL', 'USDC']`); `minTokenCreatedAt`/`maxTokenCreatedAt` filter on the token's creation rather than the pool's; `minBundlerBalance`/`maxBundlerBalance` filter on tokens held by bundlers; and `minMigrationSeconds` (exclusive) / `maxMigrationSeconds` (inclusive) filter on the seconds from creation to migration, which results return as `migrationSeconds` next to `graduatedAt` (milliseconds). `maxMigrationSeconds: 0` finds same-block migrations. `format: 'full'` returns full token objects on search and deployer queries. Holder enrichment accepts `'identity'`, `'walletPnl'`, `'identity,walletPnl'`, `'all'`, or `'*'`. See [`SearchParams` and response types](./src/interfaces.ts).
+Search supports market and launchpad arrays, distribution and risk filters, social filters, and cursor pagination. `quoteToken` takes mints or symbols (`['SOL', 'USDC']`); `minTokenCreatedAt`/`maxTokenCreatedAt` filter on the token's creation rather than the pool's; `minBundlerBalance`/`maxBundlerBalance` filter on tokens held by bundlers; and `minMigrationSeconds` (exclusive) / `maxMigrationSeconds` (inclusive) filter on the seconds from creation to migration, which results return as `migrationSeconds` next to `graduatedAt` (milliseconds). `maxMigrationSeconds: 0` finds same-block migrations. `format: 'full'` returns full token objects on search and deployer queries. Holder enrichment accepts `'identity'`, `'walletPnl'`, `'age'`, several as a list (`['identity', 'age']`) or joined by commas, `'all'`, or `'*'`, on `getTokenHolders` and on `getTokenHoldersPaginated(mint, { limit, cursor, enrich })`. `age` is the holder's first incoming transfer and its funder, null when unknown; an enriched page holds at most 1,000 holders. Exchange wallets carry their logo in `identity.exchange.image`. See [`SearchParams` and response types](./src/interfaces.ts).
 
 ### PnL v2 behavior
 
@@ -380,7 +410,7 @@ try {
 }
 ```
 
-`DataApiError` exposes `message`, optional `status`, `code`, and `details`. On `Client`, a `503` is a `ServiceUnavailableError` (status 503, code `SERVICE_UNAVAILABLE`); `PredictionMarketsClient` keeps a `DataApiError` with code `SERVICE_BUSY`. `retryAfter` is in seconds and is undefined when the API does not send it. The REST client does not retry requests, except that the trades v2 iterators retry a `503` up to 3 times; apply your own bounded retry policy elsewhere. Stream failures use the `error` event.
+`DataApiError` exposes `message`, optional `status`, `code`, and `details`. On `Client`, a `503` is a `ServiceUnavailableError` (status 503, code `SERVICE_UNAVAILABLE`); `PredictionMarketsClient` keeps a `DataApiError` with code `SERVICE_BUSY`. `retryAfter` is in seconds and is undefined when the API does not send it. The REST client does not retry requests, except that the trades v2 and wallet v2 iterators retry a `503` up to 3 times; apply your own bounded retry policy elsewhere. Stream failures use the `error` event.
 
 ## Compatibility
 

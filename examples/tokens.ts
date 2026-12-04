@@ -222,3 +222,30 @@ export async function getPaginatedHolders(tokenAddress: string) {
     handleError(error);
   }
 }
+
+// Every holder with the date its wallet was first funded and by whom
+export async function getHolderAges(tokenAddress: string) {
+  try {
+    let cursor: string | undefined;
+
+    console.log(`\n🕰️ Holder wallet ages for ${tokenAddress.slice(0, 8)}...:`);
+
+    do {
+      // An enriched page holds at most 1,000 holders.
+      const page = await client.getTokenHoldersPaginated(tokenAddress, { limit: 1000, cursor, enrich: ['identity', 'age'] });
+
+      for (const holder of page.accounts) {
+        const funded = holder.age ? new Date(holder.age.unix * 1000).toISOString().slice(0, 10) : 'unknown';
+        const funder = holder.age?.funder;
+        const from = funder ? ` by ${funder.identity?.name ?? funder.wallet.slice(0, 8)}` : '';
+        console.log(`${holder.wallet.slice(0, 8)}... ${holder.percentage.toFixed(2)}% - first funded ${funded}${from}`);
+      }
+
+      cursor = page.hasMore && page.cursor ? page.cursor : undefined;
+    } while (cursor);
+
+    return true;
+  } catch (error) {
+    handleError(error);
+  }
+}

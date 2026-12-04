@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+- Wallet v2: `getWalletOverviewV2()`, `getWalletTokensV2()`, `getWalletPositionsV2()`, `getWalletChartV2()` and `getPortfolioPlatformsV2()` for `/v2/wallet/{wallet}`, its `/tokens`, `/positions` and `/chart`, and `/v2/portfolio/platforms`.
+- `iterateWalletTokensV2()` and `iterateWalletPositionsV2()`, which follow cursors to the last page and retry a 503 up to 3 times after `retryAfter` seconds, like the trades v2 iterators.
+- Options `limit`, `cursor`, `sortDirection`, `sort` and `minValue` on tokens, `platform` and `category` on positions, and `interval`, `timeFrom`/`timeTo` in seconds and `includesPositions` on the chart, checked before the request is sent (including the longest chart range per interval).
+- `WalletV2Overview`, `WalletV2TokensResponse`, `WalletV2PositionsResponse`, `WalletV2ChartResponse`, `PortfolioPlatformsV2Response`, `WalletV2Token`, `WalletV2Position`, `WalletV2Asset`, `WalletV2Reward`, `WalletV2Market` and the parameter types.
+- Wallet v2 example, tests built from the published examples, and live checks.
+- Holder wallet age: `getTokenHolders(mint, 'age')` adds `age` to each holder, the wallet's first incoming transfer and its funder (`WalletV2Age`, null when unknown). `enrich` also takes a list, such as `['identity', 'age']`.
+- `getTokenHoldersPaginated(mint, { limit, cursor, enrich })`: the same `identity`, `walletPnl` and `age` enrichment on every page of holders. An enriched page holds at most 1,000 holders; the response's `limit` is the size used.
+- `identity.exchange.image`: the logo of a known exchange, wherever an identity is returned.
+- `HolderEnrich`, `HolderEnrichModule`, `HolderEnrichment`, `TokenHoldersPaginatedParams`, `TokenHoldersPageResponse` and `IdentityExchange`.
+
+### Fixed
+
+- `getTopTraders(page, true)` sends `expandPnl`, the name the API reads. It sent `expandPnL`, which the API ignored.
+- `getTokenHoldersPaginated()` documents the API's page size: 1,000 by default, 5,000 at most.
+
 ## 0.7.0
 
 ### Added

@@ -46,6 +46,9 @@ import {
   SubscriptionResponse,
   ChartDataParams,
   PaginatedTokenHoldersResponse,
+  TokenHoldersPageResponse,
+  TokenHoldersPaginatedParams,
+  HolderEnrich,
   PnlV2KOLLeaderboardParams,
   PnlV2KOLLeaderboardResponse,
   PnlV2KOLPeriodParams,
@@ -99,6 +102,14 @@ import {
   WalletTradesV2Params,
   TradesV2Response,
   BasicTradesV2Response,
+  WalletV2Overview,
+  WalletV2TokensResponse,
+  WalletV2PositionsResponse,
+  WalletV2ChartResponse,
+  PortfolioPlatformsV2Response,
+  WalletTokensV2Params,
+  WalletPositionsV2Params,
+  WalletChartV2Params,
 } from './interfaces';
 
 import { decodeBinaryEvents } from './event-processor';
@@ -481,27 +492,58 @@ export class Client {
   /**
    * Get token holders information
    * @param tokenAddress The token's mint address
+   * @param enrich Adds to each holder: `identity`, `walletPnl`, `age` (when the wallet was first funded
+   * and by whom), several as a list or joined by commas, or `all`
    * @returns Information about token holders
    */
-  async getTokenHolders(tokenAddress: string, enrich?: 'identity' | 'walletPnl' | 'identity,walletPnl' | 'all' | '*'): Promise<TokenHoldersResponse> {
+  async getTokenHolders(tokenAddress: string, enrich: HolderEnrich): Promise<TokenHoldersResponse>;
+  async getTokenHolders(tokenAddress: string, enrich?: 'identity' | 'walletPnl' | 'identity,walletPnl' | 'all' | '*'): Promise<TokenHoldersResponse>;
+  async getTokenHolders(tokenAddress: string, enrich?: HolderEnrich): Promise<TokenHoldersResponse> {
     this.validatePublicKey(tokenAddress, 'tokenAddress');
-    const qs = enrich ? this.buildQueryString({ enrich }) : '';
+    const modules = this.holderEnrich(enrich);
+    const qs = modules ? this.buildQueryString({ enrich: modules }) : '';
     return this.request<TokenHoldersResponse>(`/tokens/${tokenAddress}/holders${qs}`);
+  }
+
+  /**
+   * `enrich` of the holder routes as its query value. A string is sent as it is, as before; the API
+   * reads it without regard to case and skips a module it does not know. A list is checked and joined.
+   */
+  private holderEnrich(enrich?: HolderEnrich): string | undefined {
+    if (!Array.isArray(enrich)) return enrich || undefined;
+    const known = ['identity', 'walletPnl', 'age'];
+    if (enrich.some(module => !known.includes(module))) {
+      throw new ValidationError('An enrich list holds identity, walletPnl or age');
+    }
+    return enrich.join(',') || undefined;
   }
 
   /**
    * Get token holders with pagination support
    * @param tokenAddress The token's mint address
-   * @param limit Number of holders to return per page (default: 100, max: 100)
+   * @param params `limit` (1 to 5000, default 1000), `cursor` of the previous page and `enrich`:
+   * `identity`, `walletPnl`, `age`, several, or `all`. An enriched page holds at most 1000 holders;
+   * the response's `limit` is the size used.
+   * @returns Paginated token holders information
+   */
+  async getTokenHoldersPaginated(tokenAddress: string, params: TokenHoldersPaginatedParams): Promise<TokenHoldersPageResponse>;
+  /**
+   * Get token holders with pagination support
+   * @param tokenAddress The token's mint address
+   * @param limit Number of holders to return per page (default: 1000, max: 5000)
    * @param cursor Pagination cursor from previous response
    * @returns Paginated token holders information
    */
+  async getTokenHoldersPaginated(tokenAddress: string, limit?: number, cursor?: string): Promise<PaginatedTokenHoldersResponse>;
   async getTokenHoldersPaginated(
     tokenAddress: string,
-    limit?: number,
-    cursor?: string
-  ): Promise<PaginatedTokenHoldersResponse> {
+    limitOrParams?: number | TokenHoldersPaginatedParams,
+    pageCursor?: string
+  ): Promise<PaginatedTokenHoldersResponse | TokenHoldersPageResponse> {
     this.validatePublicKey(tokenAddress, 'tokenAddress');
+    const options = typeof limitOrParams === 'object' && limitOrParams !== null ? limitOrParams : undefined;
+    const limit = options ? options.limit : (limitOrParams as number | undefined);
+    const cursor = options ? options.cursor : pageCursor;
 
     const params = new URLSearchParams();
     if (limit) {
@@ -511,9 +553,11 @@ export class Client {
       params.append('limit', limit.toString());
     }
     if (cursor) params.append('cursor', cursor);
+    const modules = this.holderEnrich(options?.enrich);
+    if (modules) params.append('enrich', modules);
 
     const query = params.toString() ? `?${params.toString()}` : '';
-    return this.request<PaginatedTokenHoldersResponse>(
+    return this.request<PaginatedTokenHoldersResponse | TokenHoldersPageResponse>(
       `/tokens/${tokenAddress}/holders/paginated${query}`
     );
   }
@@ -1254,7 +1298,8 @@ export class Client {
    */
   private async *paginateTradesV2<T extends { nextCursor: string | null; hasNextPage: boolean }>(
     start: string | undefined,
-    load: (cursor: string | undefined) => Promise<T>
+    load: (cursor: string | undefined) => Promise<T>,
+    what = 'Trade'
   ): AsyncGenerator<T, void, undefined> {
     let cursor = start || undefined;
     const seen = new Set<string>(cursor ? [cursor] : []);
@@ -1264,7 +1309,7 @@ export class Client {
       const next = page.nextCursor;
       if (!page.hasNextPage || !next || next === cursor) return;
       if (seen.has(next)) {
-        throw new DataApiError('Trade pagination returned a cursor it already returned');
+        throw new DataApiError(`${what} pagination returned a cursor it already returned`);
       }
       seen.add(next);
       cursor = next;
@@ -1410,6 +1455,168 @@ export class Client {
   iterateWalletTradesV2(wallet: string, params?: WalletTradesV2Params): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined>;
   async *iterateWalletTradesV2(wallet: string, params: WalletTradesV2Params = {}): AsyncGenerator<TradesV2Response | BasicTradesV2Response, void, undefined> {
     yield* this.paginateTradesV2(params.cursor, (cursor) => this.getWalletTradesV2(wallet, { ...params, cursor }));
+  }
+
+  // ======== WALLET V2 ENDPOINTS ========
+
+  /** Validate the paging options of the wallet v2 list routes with the server's rules. */
+  private walletV2Paging(params: Record<string, unknown>, query: Record<string, string>): void {
+    const { limit, cursor, sortDirection } = params;
+    if (limit !== undefined) {
+      // The API returns at most 500 rows for any larger limit.
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) {
+        throw new ValidationError('limit must be a positive integer');
+      }
+      query.limit = String(limit);
+    }
+    if (cursor !== undefined) {
+      if (typeof cursor !== 'string') throw new ValidationError('cursor must be a string');
+      query.cursor = cursor;
+    }
+    if (sortDirection !== undefined) {
+      const sort = typeof sortDirection === 'string' ? sortDirection.toUpperCase() : sortDirection;
+      if (sort !== 'ASC' && sort !== 'DESC') throw new ValidationError('sortDirection must be ASC or DESC');
+      query.sortDirection = sort;
+    }
+  }
+
+  /** Like the API, null and '' mean not set. */
+  private setOptions(input: object): Record<string, unknown> {
+    const params: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(input)) {
+      if (value !== null && value !== undefined && value !== '') params[key] = value;
+    }
+    return params;
+  }
+
+  /**
+   * A wallet's net worth across its tokens and DeFi positions: the 24-hour change, the split by
+   * category and by platform, yield at today's rates, claimable rewards, the 10 largest holdings,
+   * its identity and when it was first funded. If a platform can't be loaded at the moment, it is
+   * left out of the totals and the request still succeeds. A 503 is a `ServiceUnavailableError` with `retryAfter`.
+   * @param wallet Wallet address
+   */
+  async getWalletOverviewV2(wallet: string): Promise<WalletV2Overview> {
+    this.validatePublicKey(wallet, 'wallet');
+    return this.request<WalletV2Overview>(`/v2/wallet/${wallet}`);
+  }
+
+  /**
+   * Every token the wallet holds, one row per mint, largest value first by default, with price,
+   * 24-hour change, market cap, yield for yield-bearing tokens and the pool its price comes from.
+   * Receipt tokens of a position (LP tokens, vault shares) are in `getWalletPositionsV2` instead.
+   * @param wallet Wallet address
+   * @param params Paging, `sort` and `minValue`
+   */
+  async getWalletTokensV2(wallet: string, params: WalletTokensV2Params = {}): Promise<WalletV2TokensResponse> {
+    this.validatePublicKey(wallet, 'wallet');
+    const options = this.setOptions(params);
+    const query: Record<string, string> = {};
+    this.walletV2Paging(options, query);
+    const { sort, minValue } = options;
+    if (sort !== undefined) {
+      if (sort !== 'value' && sort !== 'amount' && sort !== 'change24h') {
+        throw new ValidationError('sort must be value, amount or change24h');
+      }
+      query.sort = sort;
+    }
+    if (minValue !== undefined) {
+      if (typeof minValue !== 'number' || !Number.isFinite(minValue) || minValue < 0) {
+        throw new ValidationError('minValue must be a number of USD, 0 or more');
+      }
+      query.minValue = String(minValue);
+    }
+    return this.request<WalletV2TokensResponse>(`/v2/wallet/${wallet}/tokens${this.buildQueryString(query)}`);
+  }
+
+  /**
+   * The wallet's DeFi positions (lending, liquidity, farming, staking, leverage, open orders), largest
+   * first by default. Each has its tokens, `apy`, `yearlyUsd`,
+   * `healthPercent` for loans, `inRange` for concentrated liquidity and claimable rewards.
+   * @param wallet Wallet address
+   * @param params Paging, `platform` and `category`
+   */
+  async getWalletPositionsV2(wallet: string, params: WalletPositionsV2Params = {}): Promise<WalletV2PositionsResponse> {
+    this.validatePublicKey(wallet, 'wallet');
+    const options = this.setOptions(params);
+    const query: Record<string, string> = {};
+    this.walletV2Paging(options, query);
+    const { platform, category } = options;
+    if (platform !== undefined) {
+      if (typeof platform !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(platform)) {
+        throw new ValidationError('platform must be an id from getPortfolioPlatformsV2');
+      }
+      query.platform = platform;
+    }
+    if (category !== undefined) {
+      const categories = ['liquidity', 'lending', 'staking', 'leverage', 'orders', 'rewards', 'other'];
+      if (typeof category !== 'string' || !categories.includes(category)) {
+        throw new ValidationError(`category must be one of ${categories.join(', ')}`);
+      }
+      query.category = category;
+    }
+    return this.request<WalletV2PositionsResponse>(`/v2/wallet/${wallet}/positions${this.buildQueryString(query)}`);
+  }
+
+  /**
+   * The wallet's net worth over time, one point per day (default) or hour in UTC, with the change
+   * over 24 hours and 30 days. Older points count tokens only (`includesPositions: false`);
+   * `includesPositions: true` leaves them out.
+   * @param wallet Wallet address
+   * @param params `interval`, `timeFrom`/`timeTo` in seconds and `includesPositions`
+   */
+  async getWalletChartV2(wallet: string, params: WalletChartV2Params = {}): Promise<WalletV2ChartResponse> {
+    this.validatePublicKey(wallet, 'wallet');
+    const { interval, timeFrom, timeTo, includesPositions } = this.setOptions(params);
+    const query: Record<string, string> = {};
+    // The longest range per request, in seconds.
+    const longest: Record<string, number> = { '1h': 90 * 86400, '1d': 5 * 365 * 86400 };
+    if (interval !== undefined) {
+      if (interval !== '1h' && interval !== '1d') throw new ValidationError('interval must be 1h or 1d');
+      query.interval = interval;
+    }
+    const seconds = (name: string, value: unknown) => {
+      if (value === undefined) return undefined;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 4294967295) {
+        throw new ValidationError(`${name} must be a Unix timestamp in seconds (milliseconds are rejected)`);
+      }
+      return value;
+    };
+    const from = seconds('timeFrom', timeFrom);
+    const to = seconds('timeTo', timeTo);
+    if (from !== undefined) {
+      const end = to ?? Math.floor(Date.now() / 1000);
+      if (from > end) throw new ValidationError('timeFrom must be less than or equal to timeTo');
+      const max = longest[(interval as string | undefined) ?? '1d'];
+      if (end - from > max) {
+        throw new ValidationError(`The range is too long for interval ${interval ?? '1d'}: up to ${max / 86400} days`);
+      }
+      query.time_from = String(from);
+    }
+    if (to !== undefined) query.time_to = String(to);
+    if (includesPositions !== undefined) {
+      if (typeof includesPositions !== 'boolean') throw new ValidationError('includesPositions must be true or false');
+      query.includesPositions = String(includesPositions);
+    }
+    return this.request<WalletV2ChartResponse>(`/v2/wallet/${wallet}/chart${this.buildQueryString(query)}`);
+  }
+
+  /** Every DeFi platform wallet v2 supports, with its services, logo, website and status. */
+  async getPortfolioPlatformsV2(): Promise<PortfolioPlatformsV2Response> {
+    return this.request<PortfolioPlatformsV2Response>('/v2/portfolio/platforms');
+  }
+
+  /**
+   * Page through a wallet's tokens with the same options until the last page. Starts from
+   * `params.cursor` when given. A 503 is retried up to 3 times after `retryAfter` seconds.
+   */
+  async *iterateWalletTokensV2(wallet: string, params: WalletTokensV2Params = {}): AsyncGenerator<WalletV2TokensResponse, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getWalletTokensV2(wallet, { ...params, cursor }), 'Wallet token');
+  }
+
+  /** Page through a wallet's DeFi positions. See `iterateWalletTokensV2`. */
+  async *iterateWalletPositionsV2(wallet: string, params: WalletPositionsV2Params = {}): AsyncGenerator<WalletV2PositionsResponse, void, undefined> {
+    yield* this.paginateTradesV2(params.cursor, (cursor) => this.getWalletPositionsV2(wallet, { ...params, cursor }), 'Wallet position');
   }
 
   // ======== TRANSFER ENDPOINTS ========
@@ -1907,7 +2114,7 @@ export class Client {
     sortBy?: 'total' | 'winPercentage'
   ): Promise<TopTradersResponse> {
     const params = new URLSearchParams();
-    if (expandPnL) params.append('expandPnL', 'true');
+    if (expandPnL) params.append('expandPnl', 'true');
     if (sortBy) params.append('sortBy', sortBy);
 
     const query = params.toString() ? `?${params.toString()}` : '';
