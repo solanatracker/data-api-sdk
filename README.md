@@ -4,7 +4,7 @@ JavaScript and TypeScript clients for Solana token data, prices, wallets, trades
 
 [API documentation](https://docs.solanatracker.io/) · [Get an API key](https://www.solanatracker.io/account/data-api) · [Examples](./examples/) · [Report an issue](https://github.com/solanatracker/data-api-sdk/issues)
 
-Version **0.8.0** adds wallet v2: a wallet's net worth, tokens, DeFi positions on more than 100 platforms and net worth history, plus wallet age on token holders. Version 0.7.0 added trades v2. See the [release notes](./CHANGELOG.md).
+Version **0.9.0** adds fresh wallets, insiders found by funding links to the creator, wallet roles and live OHLCV candles. Version 0.8.0 added wallet v2 and wallet age on token holders. See the [release notes](./CHANGELOG.md).
 
 ## Contents
 
@@ -12,6 +12,7 @@ Version **0.8.0** adds wallet v2: a wallet's net worth, tokens, DeFi positions o
 - [Quick start](#quick-start)
 - [Wallet v2](#wallet-v2)
 - [Trades v2](#trades-v2)
+- [Fresh wallets and insiders](#fresh-wallets-and-insiders)
 - [Trades and liquidity](#trades-and-liquidity)
 - [Transfers](#transfers)
 - [Real-time streams](#real-time-streams)
@@ -139,6 +140,30 @@ stream.subscribe.tradesV2.token(mint).on((update) => {
 ```
 
 `tradesV2.token(mint)`, `.pool(mint, pool)`, `.poolWallet(mint, pool, wallet)`, `.wallet(wallet)`, `.whale(minVolume?)` and `.kol(minVolume?)` join the `v2:` rooms. Each message is a full page of new trades, newest first, with its own `tokens`, `pools` and `wallets` maps and no cursor. The minimum is `1000`, `2500`, `5000` or `10000` USD: `1000` by default on `.whale()`, and on `.kol()` all KOL trades when left out. See the [trades v2 example](./examples/trades-v2.ts).
+
+## Fresh wallets and insiders
+
+A **fresh wallet** first got the token, by a buy or a transfer, within 24 hours of its first funding. An **insider** is a wallet linked to the token's creator by funding, transfers or fee payments; `link` says how and `via` through which wallet.
+
+```typescript
+const insiders = await client.getTokenInsiders(mint);
+for (const wallet of insiders.wallets) console.log(wallet.wallet, wallet.percentage, wallet.link, wallet.via);
+
+const fresh = await client.getTokenFreshWallets(mint);
+console.log(fresh.total, fresh.initialPercentage, fresh.percentage);
+
+// The tokens where a wallet is a fresh wallet or an insider, newest first
+const roles = await client.getWalletRoles(wallet, { role: 'insider', limit: 100 });
+```
+
+- `getTokenInsiders(mint)`: every insider, the ones holding the most first. `linked` is `false` for a list from before December 11, 2026, whose wallets carry no `link` or `via`.
+- `getTokenFreshWallets(mint)`: up to 500 fresh wallets, with what each got first and holds now, `createdAt` (first funding) and `buyTime` (first got the token), both in milliseconds. `total` and the initial totals count all of them.
+- `getFreshWalletsChart(mint, type?, timeFrom?, timeTo?)`: the share fresh wallets held over time, from December 11, 2026 on.
+- `getWalletRoles(wallet, { role, limit })`: `role` is `'fresh'`, `'insider'` or both (the default), `limit` 1 to 1000; anything else throws a `ValidationError` before the request.
+- Token responses carry `risk.fresh` and `link`/`via` on `risk.insiders.wallets`; both list at most 30 wallets.
+- `searchTokens` takes `minFresh`, `minFreshPercentage`, `minFreshBalance`, `minInsiderCount` and `minInsiderBalance` with their `max` pairs, and `freshWallet` or `insiderWallet` to search only a wallet's tokens. Results carry `insiderCount`, `insiderBalance` and `fresh`.
+
+Live: `stream.subscribe.insiders(mint)` sends newly found insiders with `link` and `via`, then their balance changes; `stream.subscribe.freshWallets(mint)` sends fresh wallet balance changes with `totalFreshPercentage`. See the [fresh wallets and insiders example](./examples/fresh-insiders.ts).
 
 ## Trades and liquidity
 
@@ -304,9 +329,25 @@ Live LP events are provisional at processed commitment. Reconcile with REST hist
 
 Enriched notifications can arrive later or out of order. `identityStatus: 'partial'` means the lookup was incomplete; no later identity correction is sent for that notification. Swap subscriptions continue to carry swaps only, so a combined live feed needs both swap and liquidity subscriptions.
 
+### Live candles
+
+`subscribe.candles` streams OHLCV candles in 14 intervals, `1s` to `1d`. Load history with `getChartData()`, then let each message replace its bucket:
+
+```typescript
+const candles = new Map<number, CandleUpdate>();
+stream.subscribe.candles.token(mint, '1m').on((candle) => candles.set(candle.time, candle));
+```
+
+- `candles.token(mint, interval)` is built like the token chart; `candles.pool(mint, pool, interval)` uses one pool's own trades.
+- Live candles (`settled: false`) update the open bucket. A final (`settled: true`) arrives about 3s after the bucket closes (5s for `1s`, 13s for `5s`) and is never revised.
+- `candles.tokenFinal()` and `candles.poolFinal()` send finals only, one per closed bucket, in order.
+- Prices and volume are in USD and `time` is the bucket start in Unix seconds. An unknown interval throws.
+
+See the [candles example](./examples/candles.ts).
+
 ### Other streams
 
-Use `subscribe.price.aggregated(mint)` for aggregate prices, `subscribe.price.pool(pool)` for a specific pool, and `subscribe.wallet(wallet).balance()` for wallet balances. The SDK also exposes token lifecycle, metadata, holders, pool updates, stats, volume, snipers, insiders, fees, PnL, DCA, and prediction-market subscriptions.
+Use `subscribe.price.aggregated(mint)` for aggregate prices, `subscribe.price.pool(pool)` for a specific pool, and `subscribe.wallet(wallet).balance()` for wallet balances. The SDK also exposes token lifecycle, metadata, holders, pool updates, stats, volume, snipers, insiders, fresh wallets, bundlers, fees, PnL, DCA, and prediction-market subscriptions.
 
 Explore the [Datastream examples](./examples/datastream.ts), [PnL streams](./examples/pnl-v2-datastream.ts), and [DCA streams](./examples/dca-datastream.ts).
 
@@ -316,8 +357,8 @@ Choose an example by the data you need. The [HTTP documentation](https://docs.so
 
 For the complete method list, see [`Client`](./src/data-api.ts), [`PredictionMarketsClient`](./src/prediction-markets.ts), and [`Datastream`](./src/datastream.ts).
 
-- **Tokens and discovery:** token details, holders, deployers, search, trending, and launch stages. [Token examples](./examples/tokens.ts) · [Bundlers](./examples/bundlers.ts)
-- **Prices and charts:** current and historical prices, batch prices, OHLCV, and holder charts. [Prices](./examples/prices.ts) · [Charts](./examples/charts.ts)
+- **Tokens and discovery:** token details, holders, deployers, search, trending, and launch stages. [Token examples](./examples/tokens.ts) · [Bundlers](./examples/bundlers.ts) · [Fresh wallets and insiders](./examples/fresh-insiders.ts)
+- **Prices and charts:** current and historical prices, batch prices, OHLCV, and holder charts. [Prices](./examples/prices.ts) · [Charts](./examples/charts.ts) · [Live candles](./examples/candles.ts)
 - **Wallets and trades:** balances, portfolio data, transfers, swaps, and scoped activity history. [Wallets](./examples/wallets.ts) · [Wallet v2](./examples/wallet-v2.ts) · [Transfers](./examples/transfers.ts) · [Trades v2](./examples/trades-v2.ts) · [Trades](./examples/trades.ts) · [Liquidity](./examples/liquidity.ts)
 - **PnL v2:** KOL leaderboards, token traders, wallet analytics, positions, and batch lookups. [REST](./examples/pnl-v2.ts) · [Streams](./examples/pnl-v2-datastream.ts)
 - **Jupiter DCA:** programs, orders, token flows, buyers, sellers, users, and pairs. [REST](./examples/dca.ts) · [Streams](./examples/dca-datastream.ts)
@@ -425,6 +466,7 @@ For existing integrations:
 - Prefer `subscribe.wallet(wallet).balance()` and `.tokenBalance(mint)` over the deprecated helpers under `subscribe.tx.wallet(wallet)`.
 - Prefer `subscribe.price.aggregated(mint)` over deprecated `subscribe.price.token(mint)`; pool-specific prices remain available.
 - Risk entries use `wallet`; the deprecated `address` alias remains normalized for 0.3 consumers, and omitted bundler categories are normalized to empty categories.
+- Existing types keep their keys: `risk.fresh` is on `TokenRiskWithFresh` (the type of every returned `risk`) and the search totals are on `SearchTokenRiskResult` (the type of `searchTokens` results). `subscribe.insiders()` returns `InsiderUpdate`, a `SniperInsiderUpdate` with optional `link` and `via`, and always delivers `amount` as a string.
 
 ## Development
 

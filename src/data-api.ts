@@ -5,11 +5,17 @@ import {
   TopHolder,
   AthPrice,
   BundlersResponse,
+  InsidersResponse,
+  FreshWalletsResponse,
+  FreshChartResponse,
+  WalletRole,
+  WalletRolesParams,
+  WalletRolesResponse,
   DeployerTokensResponse,
   DeployerParams,
   SearchParams,
   SearchResponse,
-  SearchTokenResult,
+  SearchTokenRiskResult,
   TokenOverview,
   PriceData,
   PriceHistoryData,
@@ -593,6 +599,27 @@ export class Client {
     return this.request<BundlersResponse>(`/tokens/${tokenAddress}/bundlers`);
   }
 
+  /**
+   * Get every insider of a token, largest holders first: wallets linked to its creator by
+   * funding, transfers or fee payments. A token with no insiders returns an empty list.
+   * @param tokenAddress The token's mint address
+   */
+  async getTokenInsiders(tokenAddress: string): Promise<InsidersResponse> {
+    this.validatePublicKey(tokenAddress, 'tokenAddress');
+    return this.request<InsidersResponse>(`/tokens/${tokenAddress}/insiders`);
+  }
+
+  /**
+   * Get up to 500 fresh wallets of a token, largest holders first: wallets that first got the
+   * token within 24 hours of their first funding. `total` and the initial totals count all of
+   * them. A token with no fresh wallets returns an empty list.
+   * @param tokenAddress The token's mint address
+   */
+  async getTokenFreshWallets(tokenAddress: string): Promise<FreshWalletsResponse> {
+    this.validatePublicKey(tokenAddress, 'tokenAddress');
+    return this.request<FreshWalletsResponse>(`/tokens/${tokenAddress}/fresh`);
+  }
+
 
   /**
    * Get tokens created by a specific wallet with pagination
@@ -635,9 +662,11 @@ export class Client {
    * @returns Search results (TokenDetailResponse items when format=full)
    */
   async searchTokens(params: SearchParams & { format: 'full' }): Promise<SearchResponse<TokenDetailResponse>>;
-  async searchTokens(params: SearchParams): Promise<SearchResponse<SearchTokenResult>>;
-  async searchTokens(params: SearchParams): Promise<SearchResponse<SearchTokenResult> | SearchResponse<TokenDetailResponse>> {
-    return this.request<SearchResponse<SearchTokenResult>>(`/search${this.buildQueryString(params)}`);
+  async searchTokens(params: SearchParams): Promise<SearchResponse<SearchTokenRiskResult>>;
+  async searchTokens(
+    params: SearchParams
+  ): Promise<SearchResponse<SearchTokenRiskResult> | SearchResponse<TokenDetailResponse>> {
+    return this.request<SearchResponse<SearchTokenRiskResult>>(`/search${this.buildQueryString(params)}`);
   }
 
   /**
@@ -937,6 +966,35 @@ export class Client {
   async getWalletChart(wallet: string): Promise<WalletChartResponse> {
     this.validatePublicKey(wallet, 'wallet');
     return this.request<WalletChartResponse>(`/wallet/${wallet}/chart`);
+  }
+
+  /**
+   * Get the tokens where a wallet is a fresh wallet or an insider, newest first. To search
+   * only those tokens, use `searchTokens({ freshWallet })` or `searchTokens({ insiderWallet })`.
+   * @param owner Wallet address
+   * @param params `role`: `'fresh'`, `'insider'` or both (the default); `limit`: 1 to 1000 tokens across both lists (default 1000)
+   * @throws ValidationError for an invalid wallet, role or limit, before any request
+   */
+  async getWalletRoles(owner: string, params: WalletRolesParams = {}): Promise<WalletRolesResponse> {
+    this.validatePublicKey(owner, 'owner');
+
+    const query: Record<string, string | number> = {};
+    if (params.role !== undefined) {
+      const roles = Array.isArray(params.role) ? params.role : [params.role];
+      const valid: WalletRole[] = ['fresh', 'insider'];
+      if (roles.length === 0 || roles.some((role) => !valid.includes(role))) {
+        throw new ValidationError(`Invalid role: ${roles.join(',') || '(empty)'}. Use 'fresh', 'insider' or both`);
+      }
+      query.role = Array.from(new Set(roles)).join(',');
+    }
+    if (params.limit !== undefined) {
+      if (!Number.isInteger(params.limit) || params.limit < 1 || params.limit > 1000) {
+        throw new ValidationError(`Invalid limit: ${params.limit}. Use an integer from 1 to 1000`);
+      }
+      query.limit = params.limit;
+    }
+
+    return this.request<WalletRolesResponse>(`/wallet/${owner}/roles${this.buildQueryString(query)}`);
   }
 
   /**
@@ -2042,6 +2100,32 @@ export class Client {
 
     const query = params.toString() ? `?${params.toString()}` : '';
     return this.request<BundlersChartResponse>(`/bundlers/chart/${tokenAddress}${query}`);
+  }
+
+  /**
+   * Get the percentage of the supply fresh wallets held over time, up to the 1000 most
+   * recent points. History starts on December 11, 2026; a token without any throws a
+   * `DataApiError` with status 404.
+   * @param tokenAddress Token address
+   * @param type Time interval (e.g., "1s", "1m", "1h", "1d")
+   * @param timeFrom Start time (Unix timestamp in seconds)
+   * @param timeTo End time (Unix timestamp in seconds)
+   */
+  async getFreshWalletsChart(
+    tokenAddress: string,
+    type?: string,
+    timeFrom?: number,
+    timeTo?: number
+  ): Promise<FreshChartResponse> {
+    this.validatePublicKey(tokenAddress, 'tokenAddress');
+
+    const params = new URLSearchParams();
+    if (type) params.append('type', type);
+    if (timeFrom) params.append('time_from', timeFrom.toString());
+    if (timeTo) params.append('time_to', timeTo.toString());
+
+    const query = params.toString() ? `?${params.toString()}` : '';
+    return this.request<FreshChartResponse>(`/fresh/chart/${tokenAddress}${query}`);
   }
 
   // ======== PNL DATA ENDPOINTS ========

@@ -110,6 +110,127 @@ export interface RiskCategory {
   wallets: RiskWallet[];
 }
 
+/**
+ * How an insider is linked to the token's creator.
+ * - `creatorFunded`: the creator funded the wallet, directly or through other wallets.
+ * - `fundedCreator`: the wallet funded the creator, directly or through other wallets.
+ * - `sharedFunder`: one private wallet funded both.
+ * - `creatorSent`: the creator sent it SOL at or before its first buy, around launch.
+ * - `batch`: one of a batch of wallets funded with the same amount, tied to the creator.
+ * - `cluster`: one of a batch of same-amount wallets from a private funder, with no tie to the creator, that trade little else.
+ * - `creatorPaid`: the creator paid the fee of its buy.
+ * - `insiderPaid`: another insider paid the fee of its buy.
+ * - `receivedFromCreator` / `receivedFromInsider`: never bought, got the token by a transfer from the creator or an insider.
+ */
+export type InsiderLink =
+  | 'creatorFunded'
+  | 'fundedCreator'
+  | 'sharedFunder'
+  | 'creatorSent'
+  | 'batch'
+  | 'cluster'
+  | 'creatorPaid'
+  | 'insiderPaid'
+  | 'receivedFromCreator'
+  | 'receivedFromInsider';
+
+/** Fields that say how an insider is linked to the creator. Absent on lists from before December 11, 2026. */
+export interface InsiderLinkFields {
+  /** How the wallet is linked to the creator. */
+  link?: InsiderLink;
+  /**
+   * The wallet the link goes through: the creator, the wallet itself for `fundedCreator`,
+   * the shared funder, the batch funder, or the other insider.
+   */
+  via?: string;
+}
+
+/** An insider in `risk.insiders.wallets`, with the SDK's legacy `address` alias. */
+export interface InsiderRiskWallet extends RiskWallet, InsiderLinkFields {}
+
+/** `risk.insiders`: `count` and the totals cover every insider; `wallets` lists the 30 holding the most. */
+export interface InsiderRiskCategory extends RiskCategory {
+  wallets: InsiderRiskWallet[];
+}
+
+/** An insider of a token: a wallet linked to its creator by funding, transfers or fee payments. */
+export interface InsiderWallet extends InsiderLinkFields {
+  /** Wallet public key */
+  wallet: string;
+  /** Tokens the wallet holds now (UI amount) */
+  balance: number;
+  /** Percent of the supply the wallet holds now */
+  percentage: number;
+}
+
+/** `getTokenInsiders()`: every insider of a token, the ones holding the most first. */
+export interface InsidersResponse {
+  /** Number of insiders found */
+  total: number;
+  /** Tokens all insiders hold now */
+  balance: number;
+  /** Percent of the supply all insiders hold now */
+  percentage: number;
+  /**
+   * `true` when the list was found by funding links to the creator. `false` for a list from
+   * before December 11, 2026, made by the old rule (holders that never traded); those
+   * wallets carry no `link` or `via`.
+   */
+  linked: boolean;
+  wallets: InsiderWallet[];
+}
+
+/** A fresh wallet: it first got the token within 24 hours of its first funding. */
+export interface FreshWallet {
+  /** Wallet public key */
+  wallet: string;
+  /** Tokens the wallet got first (UI amount) */
+  initialBalance: number;
+  /** That first amount as a percent of the supply */
+  initialPercentage: number;
+  /** Tokens the wallet holds now (UI amount) */
+  balance: number;
+  /** Percent of the supply the wallet holds now */
+  percentage: number;
+  /** When the wallet was created (its first funding), Unix milliseconds; null when that time isn't known */
+  createdAt: number | null;
+  /** When the wallet first got the token, by a buy or a transfer, Unix milliseconds */
+  buyTime: number;
+}
+
+/** `getTokenFreshWallets()`: up to 500 fresh wallets, the ones holding the most first. */
+export interface FreshWalletsResponse {
+  /** Number of fresh wallets ever found, including ones beyond the 500 returned */
+  total: number;
+  /** Tokens fresh wallets hold now */
+  balance: number;
+  /** Percent of the supply fresh wallets hold now */
+  percentage: number;
+  /** Tokens all fresh wallets got first */
+  initialBalance: number;
+  /** That first amount as a percent of the supply */
+  initialPercentage: number;
+  wallets: FreshWallet[];
+}
+
+/**
+ * `risk.fresh`: `count` and the totals cover every fresh wallet; `wallets` lists up to 30
+ * holding the most, but can be empty for tokens with several hundred fresh wallets.
+ * Use `getTokenFreshWallets()` for the full list.
+ */
+export interface FreshCategory {
+  count: number;
+  /** Tokens fresh wallets hold now */
+  totalBalance: number;
+  /** Percent of the supply fresh wallets hold now */
+  totalPercentage: number;
+  /** Tokens fresh wallets got first */
+  totalInitialBalance: number;
+  /** That first amount as a percent of the supply */
+  totalInitialPercentage: number;
+  wallets: FreshWallet[];
+}
+
 export interface BundlerWallet {
   wallet: string;
   initialBalance: number;
@@ -237,7 +358,8 @@ export interface RiskFees {
 
 export interface TokenRisk {
   snipers: RiskCategory;
-  insiders: RiskCategory;
+  /** Wallets linked to the creator by funding, transfers or fee payments. */
+  insiders: InsiderRiskCategory;
   /**
    * The wire response may omit this summary. The SDK normalizes omission to an
    * empty category for 0.3.x compatibility; use the dedicated bundlers endpoint
@@ -253,6 +375,12 @@ export interface TokenRisk {
   jupiterVerified?: boolean;
 }
 
+/** The `risk` object of token responses. `TokenRisk` plus `fresh`, which may be absent. */
+export interface TokenRiskWithFresh extends TokenRisk {
+  /** Wallets that first got the token within 24 hours of their first funding. */
+  fresh?: FreshCategory;
+}
+
 export interface TokenRiskFactor {
   name: string;
   description: string;
@@ -265,7 +393,7 @@ export interface TokenDetailResponse {
   token: TokenInfo;
   pools: PoolInfo[];
   events: TokenEvents;
-  risk: TokenRisk;
+  risk: TokenRiskWithFresh;
   buys: number;
   sells: number;
   txns: number;
@@ -482,8 +610,38 @@ export interface SearchParams {
   maxTop10?: number;
   minDev?: number;
   maxDev?: number;
+  /** Percent of the supply insiders hold now (0-100). For a count, use `minInsiderCount`. */
   minInsiders?: number;
+  /** Percent of the supply insiders hold now (0-100). For a count, use `maxInsiderCount`. */
   maxInsiders?: number;
+  minInsiderCount?: number;
+  maxInsiderCount?: number;
+  /** Tokens insiders hold now. */
+  minInsiderBalance?: number;
+  /** Tokens insiders hold now. */
+  maxInsiderBalance?: number;
+  /** Number of fresh wallets. */
+  minFresh?: number;
+  /** Number of fresh wallets. */
+  maxFresh?: number;
+  /** Percent of the supply fresh wallets hold now (0-100). */
+  minFreshPercentage?: number;
+  /** Percent of the supply fresh wallets hold now (0-100). */
+  maxFreshPercentage?: number;
+  /** Tokens fresh wallets hold now. */
+  minFreshBalance?: number;
+  /** Tokens fresh wallets hold now. */
+  maxFreshBalance?: number;
+  /**
+   * Only the tokens where this wallet is a fresh wallet, with every other filter. When
+   * `insiderWallet` is also set, tokens where it is either. Considers up to 10,000 of its tokens.
+   */
+  freshWallet?: string;
+  /**
+   * Only the tokens where this wallet is an insider, with every other filter. When
+   * `freshWallet` is also set, tokens where it is either. Considers up to 10,000 of its tokens.
+   */
+  insiderWallet?: string;
   minSnipers?: number;
   maxSnipers?: number;
   
@@ -671,6 +829,22 @@ export interface SearchResult {
 export interface SearchTokenResult extends SearchResult {
   /** Seconds from token creation to migration (0 for the same block, may be fractional); migrated tokens only. */
   migrationSeconds?: number | null;
+}
+
+/** A `searchTokens` result with insider and fresh wallet totals. */
+export interface SearchTokenRiskResult extends SearchTokenResult {
+  /** Number of insiders found. */
+  insiderCount?: number;
+  /** Tokens insiders hold now. */
+  insiderBalance?: number;
+  /** Fresh wallets: wallets that first got the token within 24 hours of their first funding. */
+  fresh?: {
+    count: number;
+    /** Tokens they hold now */
+    balance: number;
+    /** Percent of the supply they hold now */
+    percentage: number;
+  };
 }
 
 export interface SearchResponse<T = SearchResult> {
@@ -930,7 +1104,7 @@ export interface WalletTokenDetail {
   token: TokenInfo;
   pools?: PoolInfo[];
   events?: TokenEvents;
-  risk?: TokenRisk;
+  risk?: TokenRiskWithFresh;
   balance: number;
   value: number;
 }
@@ -989,6 +1163,50 @@ export interface BundlersChartData {
 
 export interface BundlersChartResponse {
   bundlers: BundlersChartData[];
+}
+
+export interface FreshChartData {
+  /** Percent of the supply fresh wallets held */
+  percentage: number;
+  /** Unix seconds */
+  time: number;
+}
+
+/** `getFreshWalletsChart()`. History starts on December 11, 2026. */
+export interface FreshChartResponse {
+  fresh: FreshChartData[];
+}
+
+export type WalletRole = 'fresh' | 'insider';
+
+export interface WalletRolesParams {
+  /** `'fresh'`, `'insider'` or both (the default). */
+  role?: WalletRole | WalletRole[];
+  /** Maximum number of tokens across both lists, 1 to 1000 (default 1000). */
+  limit?: number;
+}
+
+export interface WalletFreshRole {
+  /** Token mint */
+  token: string;
+  /** When the wallet first got the token, Unix milliseconds */
+  time: number;
+}
+
+export interface WalletInsiderRole {
+  /** Token mint */
+  token: string;
+  /** When the wallet was found to be an insider, Unix milliseconds */
+  time: number;
+  /** How the wallet is linked to the creator; null for lists from before December 11, 2026 */
+  link?: InsiderLink | null;
+}
+
+/** `getWalletRoles()`: the tokens where a wallet is a fresh wallet or an insider, newest first. */
+export interface WalletRolesResponse {
+  wallet: string;
+  fresh: WalletFreshRole[];
+  insider: WalletInsiderRole[];
 }
 
 export interface PnLData {

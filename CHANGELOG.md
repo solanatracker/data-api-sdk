@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- Insiders: `getTokenInsiders()` for `/tokens/{token}/insiders`, every wallet linked to the creator by funding, transfers or fee payments, with `link` (`InsiderLink`) and `via`. `linked` is `false` for lists from before December 11, 2026.
+- Fresh wallets: `getTokenFreshWallets()` for `/tokens/{token}/fresh`, wallets that first got the token within 24 hours of their first funding, and `getFreshWalletsChart()` for `/fresh/chart/{token}`.
+- `getWalletRoles(wallet, { role, limit })` for `/wallet/{owner}/roles`: the tokens where a wallet is a fresh wallet or an insider. `role` and `limit` are checked before the request is sent.
+- `risk.fresh` (`FreshCategory`) on `TokenRiskWithFresh`, now the type of every returned `risk`, and `link`/`via` on `risk.insiders.wallets` (`InsiderRiskCategory`). `TokenRisk` keeps its keys.
+- Search filters `minFresh`/`maxFresh`, `minFreshPercentage`/`maxFreshPercentage`, `minFreshBalance`/`maxFreshBalance`, `minInsiderCount`/`maxInsiderCount`, `minInsiderBalance`/`maxInsiderBalance`, `freshWallet` and `insiderWallet`, and `insiderCount`, `insiderBalance` and `fresh` on `SearchTokenRiskResult`, now the type of `searchTokens` results.
+- `subscribe.freshWallets()` for the `fresh:{token}` room (`FreshWalletUpdate`).
+- `subscribe.candles.token()`, `.tokenFinal()`, `.pool()` and `.poolFinal()` for the live and final OHLCV candle rooms (`CandleUpdate`, `CandleInterval`, `CANDLE_INTERVALS`). Unknown intervals and invalid addresses throw before the room is joined.
+- `InsidersResponse`, `InsiderWallet`, `FreshWalletsResponse`, `FreshWallet`, `FreshChartResponse`, `WalletRolesResponse`, `WalletRolesParams` and `InsiderUpdate`. `SniperInsiderUpdate` is now exported.
+- Fresh wallets and insiders example and candles example.
+
+### Changed
+
+- `subscribe.insiders()` returns `InsiderUpdate`: newly found insiders carry `link` and `via`. The room sends `amount` as a number for new insiders; the SDK delivers it as a string, as on balance changes.
+
 ## 0.8.0
 
 ### Added

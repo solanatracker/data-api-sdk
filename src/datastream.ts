@@ -4,7 +4,8 @@ import {
   TokenInfo,
   PoolInfo,
   TokenEvents,
-  TokenRisk,
+  TokenRiskWithFresh,
+  InsiderLinkFields,
   WalletBalanceUpdate,
   TokenStats,
   TokenStatsTotal,
@@ -225,6 +226,8 @@ class SubscriptionMethods {
   public pnl: PnlSubscriptions;
   public dca: DcaSubscriptions;
   public pm: PredictionMarketsSubscriptions;
+  /** Live and final OHLCV candles per token or pool. */
+  public candles: CandleSubscriptions;
 
   constructor(datastream: Datastream) {
     this.ds = datastream;
@@ -238,6 +241,7 @@ class SubscriptionMethods {
     this.pnl = new PnlSubscriptions(datastream);
     this.dca = new DcaSubscriptions(datastream);
     this.pm = new PredictionMarketsSubscriptions(datastream);
+    this.candles = new CandleSubscriptions(datastream);
   }
 
   /**
@@ -380,11 +384,38 @@ class SubscriptionMethods {
   }
 
   /**
-   * Subscribe to insider updates for a token
+   * Subscribe to a token's insiders. Room: `insider:{token}`.
+   *
+   * A newly found insider comes with `previousAmount` 0, `link` and `via`; later balance
+   * changes don't repeat `link` and `via`. New insiders are found at launch and 1, 5 and
+   * 30 minutes later, up to 300 each time. `amount` is always a string.
    * @param tokenAddress The token address
    */
-  insiders(tokenAddress: string): SubscribeResponse<SniperInsiderUpdate> {
-    return this.ds._subscribe<SniperInsiderUpdate>(`insider:${tokenAddress}`);
+  insiders(tokenAddress: string): SubscribeResponse<InsiderUpdate> {
+    const subscription = this.ds._subscribe<InsiderUpdate>(`insider:${tokenAddress}`);
+    return {
+      room: subscription.room,
+      on: (callback: (data: InsiderUpdate) => void) =>
+        subscription.on((update) => {
+          if (update && typeof update.amount !== 'string') {
+            update.amount = rawAmountString(update.amount as unknown as number);
+          }
+          callback(update);
+        }),
+    };
+  }
+
+  /**
+   * Subscribe to balance changes of a token's fresh wallets: wallets that first got the token
+   * within 24 hours of their first funding. Room: `fresh:{token}`.
+   *
+   * New fresh wallets are not announced here: load the list with
+   * `client.getTokenFreshWallets()` and apply these updates.
+   * @param tokenAddress The token address
+   */
+  freshWallets(tokenAddress: string): SubscribeResponse<FreshWalletUpdate> {
+    requireAddress(tokenAddress, 'tokenAddress');
+    return this.ds._subscribe<FreshWalletUpdate>(`fresh:${tokenAddress}`);
   }
 
   /**
@@ -951,6 +982,89 @@ function requireWhaleTier(minVolume: WhaleMinVolume): void {
   if (!WHALE_TIERS.includes(minVolume)) {
     throw new Error(`minVolume must be one of: ${WHALE_TIERS.join(', ')}`);
   }
+}
+
+/** OHLCV candle intervals. Room names are case-sensitive. */
+export const CANDLE_INTERVALS = [
+  '1s',
+  '5s',
+  '15s',
+  '30s',
+  '1m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '6h',
+  '12h',
+  '1d',
+] as const;
+
+export type CandleInterval = (typeof CANDLE_INTERVALS)[number];
+
+/** A room with an unknown interval is joined but never sends anything. */
+function requireCandleInterval(interval: CandleInterval): void {
+  if (!CANDLE_INTERVALS.includes(interval)) {
+    throw new Error(`interval must be one of: ${CANDLE_INTERVALS.join(', ')}`);
+  }
+}
+
+/**
+ * Live and final OHLCV candles. Live candles (`settled: false`) update the open bucket; a
+ * final candle (`settled: true`) arrives about 3s after the bucket closes (5s for `1s`,
+ * 13s for `5s`) and is never revised. Key candles by `time`: each message replaces its bucket.
+ */
+class CandleSubscriptions {
+  constructor(private ds: Datastream) {}
+
+  /**
+   * Live and final candles for a token, built like `client.getChartData()`.
+   * Room: `candles:token:{mint}:{interval}`
+   */
+  token(mint: string, interval: CandleInterval): SubscribeResponse<CandleUpdate> {
+    requireAddress(mint, 'mint');
+    requireCandleInterval(interval);
+    return this.ds._subscribe<CandleUpdate>(`candles:token:${mint}:${interval}`);
+  }
+
+  /**
+   * Final candles only for a token: one per closed bucket, in order, never revised.
+   * Room: `candles:token:{mint}:{interval}:final`
+   */
+  tokenFinal(mint: string, interval: CandleInterval): SubscribeResponse<CandleUpdate> {
+    requireAddress(mint, 'mint');
+    requireCandleInterval(interval);
+    return this.ds._subscribe<CandleUpdate>(`candles:token:${mint}:${interval}:final`);
+  }
+
+  /**
+   * Live and final candles from one pool's own trades.
+   * Room: `candles:pool:{mint}:{pool}:{interval}`
+   */
+  pool(mint: string, pool: string, interval: CandleInterval): SubscribeResponse<CandleUpdate> {
+    requireAddress(mint, 'mint');
+    requireAddress(pool, 'pool');
+    requireCandleInterval(interval);
+    return this.ds._subscribe<CandleUpdate>(`candles:pool:${mint}:${pool}:${interval}`);
+  }
+
+  /**
+   * Final candles only for one pool: one per closed bucket, in order, never revised.
+   * Room: `candles:pool:{mint}:{pool}:{interval}:final`
+   */
+  poolFinal(mint: string, pool: string, interval: CandleInterval): SubscribeResponse<CandleUpdate> {
+    requireAddress(mint, 'mint');
+    requireAddress(pool, 'pool');
+    requireCandleInterval(interval);
+    return this.ds._subscribe<CandleUpdate>(`candles:pool:${mint}:${pool}:${interval}:final`);
+  }
+}
+
+/** A raw token amount as a string, without exponent notation. */
+function rawAmountString(value: number): string {
+  return Math.abs(value) < 1e21 ? String(value) : value.toLocaleString('en-US', { useGrouping: false });
 }
 
 /**
@@ -1896,14 +2010,14 @@ export interface TokenDetailWebsocket {
   token: TokenInfo;
   pools: PoolInfo[];
   events: TokenEvents;
-  risk: TokenRisk;
+  risk: TokenRiskWithFresh;
 }
 
 export interface CurvePercentageUpdate {
   token: TokenInfo;
   pools: PoolInfo[];
   events: TokenEvents;
-  risk: TokenRisk;
+  risk: TokenRiskWithFresh;
 }
 
 // Export types for specific data structures
@@ -2152,13 +2266,70 @@ export interface TokenMetadata {
 
 export interface SniperInsiderUpdate {
   wallet: string;
-  amount: string; // raw_amount from the update
+  /** Amount held now, in raw units */
+  amount: string;
+  /** Amount held now, in token units */
   tokenAmount: number;
+  /** Percent of the supply this wallet holds now */
   percentage: number;
+  /** Amount held before, in token units (0 for a newly found insider) */
   previousAmount: number;
+  /** Percent of the supply held before */
   previousPercentage: number;
+  /** Percent of the supply all snipers hold */
   totalSniperPercentage: number;
+  /** Percent of the supply all insiders hold */
   totalInsiderPercentage: number;
+}
+
+/**
+ * An `insider:{token}` message: a newly found insider (`previousAmount` 0, with `link` and
+ * `via`) or a balance change of a known insider (without them).
+ */
+export interface InsiderUpdate extends SniperInsiderUpdate, InsiderLinkFields {}
+
+/** A `fresh:{token}` message: one fresh wallet's balance change. */
+export interface FreshWalletUpdate {
+  /** Fresh wallet address */
+  wallet: string;
+  /** Amount held now, in raw units */
+  amount: string;
+  /** Amount held now, in token units */
+  tokenAmount: number;
+  /** Percent of the supply this wallet holds now */
+  percentage: number;
+  /** Tokens the wallet got first, by a buy or a transfer, in token units */
+  boughtAmount: number;
+  /** That first amount as a percent of the supply */
+  boughtPercentage: number;
+  /** Amount held before this change, in token units */
+  previousAmount: number;
+  /** Percent of the supply held before this change */
+  previousPercentage: number;
+  /** Percent of the supply all fresh wallets of the token hold now */
+  totalFreshPercentage: number;
+}
+
+/** An OHLCV candle from a `candles:` room. Prices and volume are in USD. */
+export interface CandleUpdate {
+  /** Token mint */
+  token: string;
+  /** Pool rooms: the pool. Token rooms: the pool the price came from, or null when it came from the token's price across its pools */
+  pool: string | null;
+  interval: CandleInterval;
+  /** Bucket start, Unix seconds, aligned to UTC */
+  time: number;
+  /** Open price; a new bucket opens at the previous close */
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  /** Traded volume in USD */
+  volume: number;
+  /** Trades in the bucket; 0 when the bucket has a price but no trade */
+  txns: number;
+  /** false for a live update of the open bucket, true for the final candle */
+  settled: boolean;
 }
 
 export interface DevHoldingUpdate {
