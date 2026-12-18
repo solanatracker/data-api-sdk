@@ -4,7 +4,7 @@ JavaScript and TypeScript clients for Solana token data, prices, wallets, trades
 
 [API documentation](https://docs.solanatracker.io/) · [Get an API key](https://www.solanatracker.io/account/data-api) · [Examples](./examples/) · [Report an issue](https://github.com/solanatracker/data-api-sdk/issues)
 
-Version **0.9.0** adds fresh wallets, insiders found by funding links to the creator, wallet roles and live OHLCV candles. Version 0.8.0 added wallet v2 and wallet age on token holders. See the [release notes](./CHANGELOG.md).
+Version **1.0.0** adds live token risk: `subscribe.risk()` streams a token's whole risk each time it changes, with the creator, Token-2022 and creator sell fields typed. Version 0.9.0 added fresh wallets, insiders, wallet roles and live OHLCV candles. See the [release notes](./CHANGELOG.md).
 
 ## Contents
 
