@@ -345,9 +345,24 @@ stream.subscribe.candles.token(mint, '1m').on((candle) => candles.set(candle.tim
 
 See the [candles example](./examples/candles.ts).
 
+### Live token risk
+
+`subscribe.risk(mint)` joins `risk:{token}`. Each message is the whole `risk` of `getTokenInfo()`, never a diff, sent each time it changes:
+
+```typescript
+stream.subscribe.risk(mint).on((risk) => console.log(risk.score, risk.risks.map((factor) => factor.name)));
+const { risk } = await client.getTokenInfo(mint); // the value to start from
+```
+
+- Start from `getTokenInfo()`, then let each message replace the risk you have.
+- SOL and the stablecoins (USDC, USDT, USD1, CASH) have no risk and get no messages.
+- As in REST responses, risk wallets also carry `address` and a missing `bundlers` arrives as an empty category. `risk.creator`, `risk.token2022`, the creator's sells on `risk.dev` and `buyTime` on sniper wallets are typed (`RiskCreator`, `RiskToken2022`, `RiskDevHolding`, `SniperRiskCategory`) here and on REST responses.
+
+See the [token risk example](./examples/risk.ts).
+
 ### Other streams
 
-Use `subscribe.price.aggregated(mint)` for aggregate prices, `subscribe.price.pool(pool)` for a specific pool, and `subscribe.wallet(wallet).balance()` for wallet balances. The SDK also exposes token lifecycle, metadata, holders, pool updates, stats, volume, snipers, insiders, fresh wallets, bundlers, fees, PnL, DCA, and prediction-market subscriptions.
+Use `subscribe.price.aggregated(mint)` for aggregate prices, `subscribe.price.pool(pool)` for a specific pool, and `subscribe.wallet(wallet).balance()` for wallet balances. The SDK also exposes token lifecycle, metadata, holders, pool updates, stats, volume, snipers, insiders, fresh wallets, token risk, bundlers, fees, PnL, DCA, and prediction-market subscriptions.
 
 Explore the [Datastream examples](./examples/datastream.ts), [PnL streams](./examples/pnl-v2-datastream.ts), and [DCA streams](./examples/dca-datastream.ts).
 
@@ -357,7 +372,7 @@ Choose an example by the data you need. The [HTTP documentation](https://docs.so
 
 For the complete method list, see [`Client`](./src/data-api.ts), [`PredictionMarketsClient`](./src/prediction-markets.ts), and [`Datastream`](./src/datastream.ts).
 
-- **Tokens and discovery:** token details, holders, deployers, search, trending, and launch stages. [Token examples](./examples/tokens.ts) · [Bundlers](./examples/bundlers.ts) · [Fresh wallets and insiders](./examples/fresh-insiders.ts)
+- **Tokens and discovery:** token details, holders, deployers, search, trending, and launch stages. [Token examples](./examples/tokens.ts) · [Bundlers](./examples/bundlers.ts) · [Fresh wallets and insiders](./examples/fresh-insiders.ts) · [Token risk](./examples/risk.ts)
 - **Prices and charts:** current and historical prices, batch prices, OHLCV, and holder charts. [Prices](./examples/prices.ts) · [Charts](./examples/charts.ts) · [Live candles](./examples/candles.ts)
 - **Wallets and trades:** balances, portfolio data, transfers, swaps, and scoped activity history. [Wallets](./examples/wallets.ts) · [Wallet v2](./examples/wallet-v2.ts) · [Transfers](./examples/transfers.ts) · [Trades v2](./examples/trades-v2.ts) · [Trades](./examples/trades.ts) · [Liquidity](./examples/liquidity.ts)
 - **PnL v2:** KOL leaderboards, token traders, wallet analytics, positions, and batch lookups. [REST](./examples/pnl-v2.ts) · [Streams](./examples/pnl-v2-datastream.ts)

@@ -375,10 +375,93 @@ export interface TokenRisk {
   jupiterVerified?: boolean;
 }
 
-/** The `risk` object of token responses. `TokenRisk` plus `fresh`, which may be absent. */
+/** A sniper in `risk.snipers.wallets`, with the SDK's legacy `address` alias. */
+export interface SniperRiskWallet extends RiskWallet {
+  /** When the wallet first bought, Unix milliseconds */
+  buyTime?: number;
+}
+
+/** `risk.snipers`: sniper wallets, the ones holding the most first. */
+export interface SniperRiskCategory extends RiskCategory {
+  wallets: SniperRiskWallet[];
+}
+
+/** `risk.dev`: the creator's holding, and what it sold once it has sold some of the token. */
+export interface RiskDevHolding extends DevHolding {
+  /** Percent of the tokens the creator bought that it sold; null when it has no recorded buys */
+  soldPercentage?: number | null;
+  /**
+   * Of the tokens the creator bought in the first 5 minutes after launch, the percent it sold
+   * in that time; null when it bought none then
+   */
+  soldEarlyPercentage?: number | null;
+  /** USD value of what the creator sold */
+  soldUsd?: number;
+  /** Time of the creator's first sell, Unix seconds */
+  firstSellTime?: number | null;
+}
+
+/** `risk.creator`: the creator's launches and first funding. */
+export interface RiskCreator {
+  /** Tokens the creator launched in the last 30 days */
+  tokens30d: number;
+  /** Tokens the creator launched in the last 7 days */
+  tokens7d: number;
+  /** Tokens the creator launched in the last 24 hours */
+  tokens24h: number;
+  /**
+   * Other creators that launched in the last 24 hours and were first funded by the same
+   * wallet; exchange wallets are not counted
+   */
+  funderCreators: number | null;
+  /** The creator's first funding, in SOL; a funding in tokens counts at its SOL value at that hour */
+  firstFundingSol: number | null;
+  /** The token of that first funding, when it wasn't SOL */
+  firstFundingMint: string | null;
+  /** When the creator was first funded, Unix seconds */
+  fundedAt: number | null;
+  /** The wallet that first funded the creator */
+  funder: string | null;
+}
+
+/** `risk.token2022`: the mint's risky Token-2022 extensions. Each key is present only when it applies. */
+export interface RiskToken2022 {
+  /** Permanent delegate: an address that can move or burn any holder's tokens */
+  pd?: string;
+  /** Non-transferable: holders cannot sell or send it */
+  nt?: 1;
+  /** New token accounts start frozen */
+  fz?: 1;
+  /** Pausable: the pause authority, or `'paused'` */
+  pa?: string;
+  /** Transfer hook program */
+  th?: string;
+  /** Transfer hook authority */
+  tha?: string;
+  /** Transfer fee, in basis points */
+  fb?: number;
+  /** The transfer fee has an authority that can change it */
+  fa?: 1;
+}
+
+/**
+ * The `risk` object of token responses and of the `risk:{token}` room: `TokenRisk` plus
+ * `fresh`, `creator`, `token2022`, the creator's sells on `dev` and `buyTime` on sniper
+ * wallets, each of which may be absent.
+ * A Jupiter-verified token has `jupiterVerified: true`, no `fresh`, `creator` or `token2022`,
+ * an empty `risks` list and a score of 0.
+ */
 export interface TokenRiskWithFresh extends TokenRisk {
+  /** Sniper wallets, with when each first bought. */
+  snipers: SniperRiskCategory;
   /** Wallets that first got the token within 24 hours of their first funding. */
   fresh?: FreshCategory;
+  /** The creator's holding; the sold fields appear once the creator has sold some of the token. */
+  dev: RiskDevHolding;
+  /** The creator's launches and first funding. Present when the creator is known. */
+  creator?: RiskCreator;
+  /** The mint's risky Token-2022 extensions. Present only when it has one. */
+  token2022?: RiskToken2022;
 }
 
 export interface TokenRiskFactor {

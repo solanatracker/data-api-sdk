@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import { ensureWebSocket } from './websocket-polyfill';
+import { normalizeLegacyRiskFields } from './risk-fields';
 import {
   TokenInfo,
   PoolInfo,
@@ -416,6 +417,26 @@ class SubscriptionMethods {
   freshWallets(tokenAddress: string): SubscribeResponse<FreshWalletUpdate> {
     requireAddress(tokenAddress, 'tokenAddress');
     return this.ds._subscribe<FreshWalletUpdate>(`fresh:${tokenAddress}`);
+  }
+
+  /**
+   * Subscribe to a token's risk. Room: `risk:{token}`.
+   *
+   * Each message is the whole `risk` object of `client.getTokenInfo()`, never a diff, sent
+   * each time it changes. Load the risk to start from with `client.getTokenInfo()`, then let
+   * each message replace it. SOL and the stablecoins (USDC, USDT, USD1, CASH) have no risk:
+   * their rooms get no messages. As in REST responses, risk wallets also carry `address`, and
+   * a missing `bundlers` is delivered as an empty category.
+   * @param tokenAddress The token address
+   */
+  risk(tokenAddress: string): SubscribeResponse<TokenRiskWithFresh> {
+    requireAddress(tokenAddress, 'tokenAddress');
+    const subscription = this.ds._subscribe<TokenRiskWithFresh>(`risk:${tokenAddress}`);
+    return {
+      room: subscription.room,
+      on: (callback: (data: TokenRiskWithFresh) => void) =>
+        subscription.on((risk) => callback(normalizeLegacyRiskFields(risk) as TokenRiskWithFresh)),
+    };
   }
 
   /**

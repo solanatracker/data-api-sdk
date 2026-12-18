@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `subscribe.risk()` for the `risk:{token}` room: a token's whole `risk`, the same object as `getTokenInfo()` returns, sent each time it changes (`TokenRiskWithFresh`). Risk wallets get the `address` alias and a missing `bundlers` becomes an empty category, as in REST responses. An invalid address throws before the room is joined.
+- `risk.creator` (`RiskCreator`), `risk.token2022` (`RiskToken2022`), the creator's sells on `risk.dev` (`RiskDevHolding`: `soldPercentage`, `soldEarlyPercentage`, `soldUsd`, `firstSellTime`) and `buyTime` on `risk.snipers.wallets` (`SniperRiskCategory`) on `TokenRiskWithFresh`, for REST responses and the room. `TokenRisk`, `RiskCategory` and `DevHolding` keep their keys.
+- Token risk example.
+
 ## 0.9.0
 
 ### Added

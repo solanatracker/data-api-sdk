@@ -117,6 +117,7 @@ import {
   WalletPositionsV2Params,
   WalletChartV2Params,
 } from './interfaces';
+import { normalizeLegacyRiskFields } from './risk-fields';
 
 import { decodeBinaryEvents } from './event-processor';
 
@@ -392,51 +393,7 @@ export class Client {
    * field names. The server now returns `wallet` and may omit `bundlers`.
    */
   private normalizeLegacyRiskFields(value: unknown): unknown {
-    if (Array.isArray(value)) {
-      value.forEach((item) => this.normalizeLegacyRiskFields(item));
-      return value;
-    }
-    if (!value || typeof value !== 'object') {
-      return value;
-    }
-
-    const record = value as Record<string, unknown>;
-    const isTokenRisk =
-      Array.isArray(record.risks) &&
-      record.snipers !== null &&
-      typeof record.snipers === 'object' &&
-      record.insiders !== null &&
-      typeof record.insiders === 'object';
-
-    if (isTokenRisk) {
-      for (const categoryName of ['snipers', 'insiders'] as const) {
-        const category = record[categoryName] as Record<string, unknown>;
-        if (Array.isArray(category.wallets)) {
-          for (const walletValue of category.wallets) {
-            if (walletValue && typeof walletValue === 'object') {
-              const wallet = walletValue as Record<string, unknown>;
-              if (typeof wallet.wallet === 'string' && wallet.address === undefined) {
-                wallet.address = wallet.wallet;
-              }
-            }
-          }
-        }
-      }
-
-      if (record.bundlers === undefined) {
-        record.bundlers = {
-          count: 0,
-          totalBalance: 0,
-          totalPercentage: 0,
-          totalInitialBalance: 0,
-          totalInitialPercentage: 0,
-          wallets: [],
-        };
-      }
-    }
-
-    Object.values(record).forEach((item) => this.normalizeLegacyRiskFields(item));
-    return value;
+    return normalizeLegacyRiskFields(value);
   }
 
   /**
